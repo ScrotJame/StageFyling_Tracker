@@ -17,7 +17,8 @@
 #   Preview hiện "L 0.45" / "R 0.47" cạnh mỗi bàn tay để chỉnh ngưỡng.
 
 settings:
-  debounce_frames: 3        # số frame liên tiếp một tư thế phải giữ trước khi được tính
+  debounce_frames: 2        # số frame liên tiếp một tư thế phải giữ trước khi được tính
+  two_hand_grace_sec: 0.25  # giữ tư thế hai tay qua các lần mất track / nhiễu ngắn khi nâng tay
   finger_ratio: 1.12        # ngón "duỗi" khi đầu ngón xa cổ tay hơn khớp giữa x hệ số này
   thumb_ratio: 1.05         # tương tự cho ngón cái (đo tới gốc ngón út)
   unmatched: keep           # tay không khớp tư thế nào: keep = giữ tư thế trước, none = gửi "none"
@@ -27,8 +28,8 @@ settings:
 # Tư thế giữ liên tục. Xét từ trên xuống, tư thế ĐẦU TIÊN khớp được chọn.
 poses:
   cupped:                   # bàn tay cong (khum, nửa nắm như đang ôm quả bóng)
-    curl: {min: 0.30, max: 0.65}   # đặt TRƯỚC fist: tay cong vừa không bị nhận nhầm là nắm tay
-    curl_spread: {max: 0.50}       # 4 ngón cong đều (chữ V / hai ngón khép thì không tính)
+    curl: {min: 0.24, max: 0.72}   # đặt TRƯỚC fist: tay cong vừa không bị nhận nhầm là nắm tay
+    curl_spread: {max: 0.65}       # nới nhẹ độ lệch giữa các ngón khi ngửa lòng bàn tay nâng lên
 
   fist:                     # nắm tay (ngón gập hẳn; tay cong vừa đã thành "cupped" ở trên)
     fingers: {index: down, middle: down, ring: down, pinky: down}
@@ -56,9 +57,9 @@ poses:
 # left / right = tư thế (tên ở mục poses) mà tay trái / tay phải thật của người phải khớp,
 # "any" = tay đó sao cũng được. Khớp thì tên này được gửi trên /stage/pose.
 two_hand_poses:
-  two_cupped:               # cả hai bàn tay cong: thiên thạch bay lên lơ lửng như không trọng lực
-    left: cupped
-    right: cupped
+  two_cupped:               # cả hai bàn tay cong (kể cả gập sâu hơn khi đang nâng mạnh): thiên thạch bay lên
+    left: [cupped, fist]
+    right: [cupped, fist]
 
   # Ví dụ:
   # two_fists:              # hai tay nắm

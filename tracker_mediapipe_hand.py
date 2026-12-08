@@ -79,7 +79,12 @@ def parse_args():
     p.add_argument("--two-hands", choices=("mid", "primary"), default="mid",
                    help="both hands visible: mid = performer at the midpoint of the hands (default); "
                         "primary = only the --hand hand drives the performer (old behaviour)")
-    p.add_argument("--min-confidence", type=float, default=0.6)
+    p.add_argument("--min-confidence", type=float, default=0.5)
+    p.add_argument("--min-tracking-confidence", type=float, default=0.35)
+    p.add_argument("--model-complexity", type=int, choices=(0, 1), default=0,
+                   help="MediaPipe Hands complexity: 0 = fast lite (default), 1 = more accurate 3D curl")
+    p.add_argument("--hand-grace", type=float, default=0.25,
+                   help="seconds to hold a hand across brief MediaPipe dropouts before reporting lost")
     p.add_argument("--margin", type=float, default=0.12,
                    help="frame border (fraction) not needed to reach the stage edge")
     # Palm size as a fraction of the image width: near -> z = -1 (downstage), far -> z = +1
@@ -173,6 +178,34 @@ class HandMeasure:
         self.curl = self.features.curl
 
 
+class HandGraceBuffer:
+    """Holds recently seen hands across brief MediaPipe dropouts (motion blur / tilt) so Unity
+    does not immediately lose HandsState.BothTracked or drop two_cupped on a 1-3 frame glitch."""
+
+    def __init__(self, grace_sec=0.25):
+        self.grace_sec = max(0.0, float(grace_sec))
+        self._last = {}  # side -> (timestamp, HandMeasure)
+
+    def update(self, now, detected):
+        """Return (effective, lost_sides): effective includes freshly detected hands plus recently
+        lost ones still within grace_sec; lost_sides are sides whose grace has expired."""
+        effective = {}
+        lost = []
+        for side in ("left", "right"):
+            hm = detected.get(side)
+            if hm is not None:
+                self._last[side] = (now, hm)
+                effective[side] = hm
+            else:
+                prev = self._last.get(side)
+                if prev is not None and now - prev[0] <= self.grace_sec:
+                    effective[side] = prev[1]
+                else:
+                    self._last.pop(side, None)
+                    lost.append(side)
+        return effective, lost
+
+
 def main():
     args = parse_args()
     mirror = not args.no_mirror
@@ -194,11 +227,12 @@ def main():
     fps_t, fps_n, fps, sent = time.perf_counter(), 0, 0.0, 0
     status = "no hand"
     two_names = {r.name for r in engine.two_hand_poses}
+    hand_grace = HandGraceBuffer(args.hand_grace)
 
-    # Two hands always (model_complexity 0 keeps it cheap; the second hand only costs when visible).
+    # Two hands always (model_complexity 0 keeps it cheap; --model-complexity 1 improves 3D curl).
     with mp_hands.Hands(static_image_mode=False, max_num_hands=2,
-                        model_complexity=0, min_detection_confidence=args.min_confidence,
-                        min_tracking_confidence=0.5) as hands:
+                        model_complexity=args.model_complexity, min_detection_confidence=args.min_confidence,
+                        min_tracking_confidence=args.min_tracking_confidence) as hands:
         try:
             while True:
                 ok, frame = cap.read()
@@ -210,7 +244,8 @@ def main():
                 rgb.flags.writeable = False
                 res = hands.process(rgb)
 
-                # Measure every detected hand (real left / right) and send each one.
+                # Measure every detected hand (real left / right) and apply brief dropout grace.
+                now = time.perf_counter()
                 measured, sides = {}, {}
                 if res.multi_hand_landmarks:
                     sides, _ = assign_sides(res)
@@ -219,28 +254,28 @@ def main():
                         wl = world[i].landmark if world and i < len(world) else None
                         measured[side] = HandMeasure(side, res.multi_hand_landmarks[i].landmark, wl, w, h,
                                                      args, mirror, engine)
+                effective, lost_sides = hand_grace.update(now, measured)
                 for side in ("left", "right"):
                     hm = measured.get(side)
                     if hm is not None:
                         osc.hand(side, True, hm.x, hm.y, hm.z, hm.curl)
-                    else:
-                        osc.hand(side, False)  # tracked 0 once on loss
-                both = len(measured) == 2
+                    elif side in lost_sides:
+                        osc.hand(side, False)  # only report loss once grace expires
+                both = len(effective) == 2
 
                 # Primary hand: drives the performer's attitude, single-hand poses and events.
                 if args.hand == "any":
-                    primary = measured.get("right") if both else next(iter(measured.values()), None)
+                    primary = effective.get("right") if both else next(iter(effective.values()), None)
                 else:
-                    primary = measured.get(args.hand)
+                    primary = effective.get(args.hand)
 
                 found = False
                 if primary is not None:
                     pts, palm_size = primary.pts, primary.palm_size
 
                     # Named pose (debounced; two-hand rules first) + events, all defined in gestures.yaml.
-                    now = time.perf_counter()
                     if not args.no_gestures:
-                        pair = {s: m.features for s, m in measured.items()} if both else None
+                        pair = {s: m.features for s, m in effective.items()} if both else None
                         pose, events = engine.update(now, pts, palm_size, mirror, primary.pts3d, hands=pair,
                                                      primary=primary.features)
                         for name, ex, ey in events:
@@ -255,31 +290,32 @@ def main():
 
                     # Performer position: the primary hand, or the midpoint of both hands.
                     if both and args.two_hands == "mid":
-                        l_, r_ = measured["left"], measured["right"]
+                        l_, r_ = effective["left"], effective["right"]
                         x, y, z = (l_.x + r_.x) * 0.5, (l_.y + r_.y) * 0.5, (l_.z + r_.z) * 0.5
                         cx, cy = (l_.cx + r_.cx) * 0.5, (l_.cy + r_.cy) * 0.5
                     else:
                         x, y, z, cx, cy = primary.x, primary.y, primary.z, primary.cx, primary.cy
 
                     found = True
-                    if args.attitude == "hand":
-                        att = hand_attitude(pts, palm_size, mirror)
-                        if att is not None:
-                            last_att = att
-                        if last_att is not None:
-                            osc.pose6d(x, y, z, *last_att)
+                    if measured:
+                        if args.attitude == "hand":
+                            att = hand_attitude(pts, palm_size, mirror)
+                            if att is not None:
+                                last_att = att
+                            if last_att is not None:
+                                osc.pose6d(x, y, z, *last_att)
+                            else:
+                                osc.pos(x, y, z)
                         else:
                             osc.pos(x, y, z)
-                    else:
-                        osc.pos(x, y, z)
-                    sent += 1
+                        sent += 1
                     pitch = f"  pitch {last_att[0]:+.0f}" if args.attitude == "hand" and last_att else ""
                     hf = engine.hand
                     detail = ""
                     if hf is not None and not args.no_gestures:
                         gaps = "  ".join(f"gap {a[0]}{b[0]} {hf.gap(a, b):.2f}" for a, b in engine.gap_pairs())
                         detail = f"  {hf.pattern()}  {gaps}"
-                    curls = "  ".join(f"{s[0].upper()} curl {m.curl:.2f}" for s, m in sorted(measured.items()))
+                    curls = "  ".join(f"{s[0].upper()} curl {m.curl:.2f}" for s, m in sorted(effective.items()))
                     tag = " (2H)" if pose in two_names else ""
                     status = (f"{pose.upper()}{tag}  xyz {x:+.2f} {y:+.2f} {z:+.2f}  "
                               f"size {palm_size / w:.2f}  {curls}{detail}{pitch}")
@@ -287,16 +323,16 @@ def main():
                     if not args.no_preview:
                         cv2.circle(frame, (int(cx), int(cy)), 9, pose_colour(pose), -1)
                         if both and args.two_hands == "mid":
-                            l_, r_ = measured["left"], measured["right"]
+                            l_, r_ = effective["left"], effective["right"]
                             cv2.line(frame, (int(l_.cx), int(l_.cy)), (int(r_.cx), int(r_.cy)), pose_colour(pose), 1)
                         for e in engine.events:  # swipe point while its pose is held: magenta = armed
                             if e.type == "swipe" and e.tip is not None:
                                 cv2.circle(frame, (int(e.tip[0]), int(e.tip[1])), 7,
                                            EVENT_COLOUR if e.detector.armed else (128, 128, 128), 2)
                 else:
-                    status = "no hand" if not measured else \
+                    status = "no hand" if not effective else \
                         f"no {args.hand} hand  " + "  ".join(f"{s[0].upper()} curl {m.curl:.2f}"
-                                                             for s, m in measured.items())
+                                                             for s, m in effective.items())
                     pose = POSE_NONE
                     engine.reset()
                 osc.tracked(found)

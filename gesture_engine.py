@@ -48,8 +48,8 @@ DIRECTIONS = {"right": 0.0, "up": 90.0, "left": 180.0, "down": -90.0}
 CURL_CHAINS = {"index": (5, 6, 7, 8), "middle": (9, 10, 11, 12), "ring": (13, 14, 15, 16),
                "pinky": (17, 18, 19, 20)}
 
-DEFAULT_SETTINGS = {"debounce_frames": 3, "finger_ratio": 1.12, "thumb_ratio": 1.05, "unmatched": "keep",
-                    "curl_flat_deg": 20.0, "curl_fist_deg": 250.0}
+DEFAULT_SETTINGS = {"debounce_frames": 2, "two_hand_grace_sec": 0.25, "finger_ratio": 1.12, "thumb_ratio": 1.05,
+                    "unmatched": "keep", "curl_flat_deg": 20.0, "curl_fist_deg": 250.0}
 
 
 def _dist(a, b):
@@ -176,7 +176,7 @@ class PoseRule:
 
 
 class TwoHandRule:
-    """Both hands at once: each side names a single-hand pose (its rule must match) or "any"."""
+    """Both hands at once: each side names a single-hand pose, a list of allowed poses, or "any"."""
 
     def __init__(self, name, spec, pose_names):
         where = f"two_hand_poses.{name}"
@@ -188,14 +188,28 @@ class TwoHandRule:
         self.name = str(name)
         self.sides = {}
         for side in ("left", "right"):
-            p = str(spec.get(side, "any"))
-            if p != "any" and p not in pose_names:
-                raise ValueError(f"{where}.{side}: no pose named '{p}'")
-            self.sides[side] = None if p == "any" else p
+            raw = spec.get(side, "any")
+            if isinstance(raw, (list, tuple)):
+                names = [str(item) for item in raw]
+                if not names or "any" in names:
+                    self.sides[side] = None
+                    continue
+                for p in names:
+                    if p not in pose_names:
+                        raise ValueError(f"{where}.{side}: no pose named '{p}'")
+                self.sides[side] = tuple(names)
+            else:
+                p = str(raw)
+                if p != "any" and p not in pose_names:
+                    raise ValueError(f"{where}.{side}: no pose named '{p}'")
+                self.sides[side] = None if p == "any" else (p,)
 
     def match(self, hands, rules):
         """hands: {"left": HandFeatures, "right": HandFeatures}; rules: {pose name: PoseRule}."""
-        return all(p is None or rules[p].match(hands[side]) for side, p in self.sides.items())
+        return all(
+            poses is None or any(rules[p].match(hands[side]) for p in poses)
+            for side, poses in self.sides.items()
+        )
 
 
 class SwipeDetector:
@@ -337,6 +351,7 @@ class GestureEngine:
         events = [EventRule(n, s, all_names) for n, s in (data.get("events") or {}).items()]
         self.settings, self.poses, self.events, self.two_hand_poses = settings, poses, events, two
         self._rules = {p.name: p for p in poses}
+        self._two_names = {r.name for r in two}
         self._mtime = os.path.getmtime(self.path)
 
     def check_reload(self):
@@ -376,6 +391,7 @@ class GestureEngine:
         self.pose = NONE
         self.pose_since = 0.0
         self._raw_last, self._raw_run = None, 0
+        self._last_two_match_t = None
         self.hand = None
         self.hands = {}
         self.raw_two_hand = None  # name of the two-hand rule matched this frame (preview), else None
@@ -409,7 +425,17 @@ class GestureEngine:
         h = self.hand = primary if primary is not None else HandFeatures(pts, palm_size, self.settings, pts3d)
         self.hands = hands or {}
         self.raw_two_hand = self.classify_two(self.hands)
-        raw = self.raw_two_hand if self.raw_two_hand is not None else self.classify(h)
+        grace = max(0.0, float(self.settings.get("two_hand_grace_sec", 0.0)))
+        if self.raw_two_hand is not None:
+            raw = self.raw_two_hand
+            if raw == self.pose:
+                self._last_two_match_t = t
+        elif (self.pose in self._two_names and self._last_two_match_t is not None
+              and t - self._last_two_match_t <= grace):
+            # Hold an active two-hand pose briefly across 1-hand dropouts or occlusion jitter.
+            raw = self.pose
+        else:
+            raw = self.classify(h)
         if raw is None:
             keep = str(self.settings["unmatched"]).lower() == "keep"
             raw = (self._raw_last if self._raw_last is not None else self.pose) if keep else NONE
@@ -417,6 +443,7 @@ class GestureEngine:
         self._raw_last = raw
         if raw != self.pose and self._raw_run >= int(self.settings["debounce_frames"]):
             self.pose, self.pose_since = raw, t
+            self._last_two_match_t = t if raw in self._two_names else None
         fired = []
         for e in self.events:
             d = e.update(t, h, self.pose, self.pose_since, mirror)

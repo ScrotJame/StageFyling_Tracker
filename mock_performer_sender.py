@@ -112,7 +112,7 @@ def path(name, t):
     return (x, y, z), (vx, vy, vz)
 
 
-CUPPED_BAND = (0.30, 0.65)  # same as gestures.yaml poses.cupped.curl
+CUPPED_BAND = (0.24, 0.72)  # same as gestures.yaml poses.cupped.curl
 # Curl cycle for --hands: (phase 0..1, left curl, right curl), smoothly interpolated.
 HAND_CURL_KEYS = ((0.00, 0.08, 0.08), (0.25, 0.08, 0.08), (0.33, 0.48, 0.50), (0.65, 0.48, 0.50),
                   (0.72, 0.10, 0.92), (0.88, 0.10, 0.92), (0.96, 0.08, 0.08), (1.00, 0.08, 0.08))
