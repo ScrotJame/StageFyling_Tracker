@@ -4,6 +4,7 @@
 opencv-python>=4.8
 numpy>=1.24
 python-osc>=1.8
+pyyaml>=6.0   # gestures.yaml (tracker_mediapipe_hand.py)
 # MediaPipe wheels lag behind new Python releases: if pip cannot find one for
 # your interpreter, run tracker_mediapipe_lite.py from a Python 3.10-3.12 venv.
 mediapipe>=0.10.14

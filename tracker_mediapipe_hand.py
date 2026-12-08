@@ -1,36 +1,56 @@
-"""Mode C: control the performer with ONE HAND held in front of the webcam (MediaPipe Hands, CPU).
+"""Mode C: control the performer with the HANDS held in front of the webcam (MediaPipe Hands, CPU).
 
-No body needs to be in frame. The hand is a puppet of the performer:
+No body needs to be in frame. A hand is a puppet of the performer:
     palm centre (image x, y)          -> performer x, y
     palm size (bigger = nearer)        -> performer z (hand near the camera = downstage)
     hand axis wrist -> middle finger   -> body axis (head): fingers up = upright,
                                           tilted = leaning, pointing sideways = flying across
-Gestures (the performer keeps following the hand in every one of them):
-    open hand (3+ fingers)             -> free: fish school swims on its own, parts around the flyer
-    fist                               -> gather: the school surrounds the performer and follows it
-    index + middle up ("V")            -> orbit: the school circles around the performer
-    hand out of frame                  -> tracked 0, Unity holds the last pose, school goes free
+Up to two hands are tracked. One hand visible: it drives the performer (as before). Two hands
+visible: the performer follows the MIDPOINT of the two hands (x, y, z averaged) and the body
+axis comes from the --hand choice (right hand for "any"); --two-hands primary keeps the old
+behaviour (only the --hand hand drives the performer).
+Each hand is also sent on its own: /stage/hand/left and /stage/hand/right (tracked, x, y, z,
+curl), x y z normalised exactly like the performer, curl 0 = flat .. 1 = fist. Left / right are
+the person's real hands (the frame is mirrored before MediaPipe, so its handedness is correct).
+Gestures (the performer keeps following the hand in every one of them) are DATA, not code:
+gestures.yaml defines the named poses (cupped, fist, v, two_together, open, ...), the two-hand
+poses (two_cupped = both hands cupped, checked first when both hands are visible) and events
+(swipe2 = index + middle held together and swiped, ...). Edit and save it while the tracker
+runs: it is reloaded within a second. Unity decides what each name does (FishBoids "Gesture
+bindings", GestureTrigger components, AsteroidField levitate pose), so a new gesture needs no
+code on either side. Single-hand poses and events use the primary hand (--hand; right when
+both are visible and --hand any).
+    hand out of frame                  -> tracked 0, pose "none", Unity holds the last pose
 
-Sends /stage/performer/pose6d (or /pos with --attitude motion), /stage/performer/tracked and
-/stage/performer/gesture (stage_osc.py).
+Sends /stage/performer/pose6d (or /pos with --attitude motion), /stage/performer/tracked,
+/stage/hand/left, /stage/hand/right, /stage/pose and /stage/event (stage_osc.py).
 
-    python tracker_mediapipe_hand.py                  # any hand, attitude from the hand
-    python tracker_mediapipe_hand.py --hand right     # follow only the right hand
+    python tracker_mediapipe_hand.py                  # any hand(s), attitude from the hand
+    python tracker_mediapipe_hand.py --hand right     # right hand drives (alone, or its attitude
+                                                      #   with the midpoint of both hands)
+    python tracker_mediapipe_hand.py --hand right --two-hands primary   # right hand only, always
     python tracker_mediapipe_hand.py --attitude motion   # position only, Unity picks the attitude
-    python tracker_mediapipe_hand.py --no-gestures    # never send gather / orbit
+    python tracker_mediapipe_hand.py --gestures my_show.yaml   # another gesture set
+    python tracker_mediapipe_hand.py --no-gestures    # never send poses / events (hands still sent)
 
 Needs mediapipe with the legacy 'solutions' API (0.10.x): run it from the .venv-mp venv.
 The preview shows the palm size: tune --size-near / --size-far to your arm's reach.
+It also shows the pose ("2H" when it comes from a two-hand rule), each hand labelled L / R with
+its curl, which fingers are up (T I M R P) and every fingertip "gap" a pose in gestures.yaml
+tests (distance / palm size), to tune the thresholds there.
 """
 
 import argparse
 import math
+import os
 import time
+import zlib
 
 import cv2
 
-from stage_osc import (DEFAULT_HOST, DEFAULT_PORT, GESTURE_FREE, GESTURE_GATHER, GESTURE_NAMES, GESTURE_ORBIT,
-                       StageOscSender, matrix_look_rotation, remap, unity_euler_from_matrix)
+from gesture_engine import NONE as POSE_NONE, GestureEngine
+from stage_osc import (DEFAULT_HOST, DEFAULT_PORT, StageOscSender, matrix_look_rotation, remap,
+                       unity_euler_from_matrix)
 
 try:
     import mediapipe as mp
@@ -43,8 +63,8 @@ except (ImportError, AttributeError) as exc:  # pragma: no cover - environment c
     )
 
 WRIST, INDEX_MCP, MIDDLE_MCP, PINKY_MCP = 0, 5, 9, 17
-FINGERS = ((8, 6), (12, 10), (16, 14), (20, 18))  # (tip, pip): index, middle, ring, pinky
-GESTURE_COLOURS = {GESTURE_FREE: (0, 255, 0), GESTURE_GATHER: (0, 165, 255), GESTURE_ORBIT: (255, 200, 0)}  # BGR
+EVENT_COLOUR = (255, 0, 255)  # BGR
+DEFAULT_GESTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gestures.yaml")
 PALM_WIDTH_TO_LENGTH = 1.25  # palm length ~ 1.25 x knuckle width (keeps size stable when the hand turns)
 
 
@@ -54,7 +74,11 @@ def parse_args():
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--hand", choices=("any", "left", "right"), default="any",
-                   help="which hand to follow (any = the most confident one)")
+                   help="which hand drives the performer: any = the visible one (the most confident; right "
+                        "when both); left/right = only that hand when alone, its attitude when both")
+    p.add_argument("--two-hands", choices=("mid", "primary"), default="mid",
+                   help="both hands visible: mid = performer at the midpoint of the hands (default); "
+                        "primary = only the --hand hand drives the performer (old behaviour)")
     p.add_argument("--min-confidence", type=float, default=0.6)
     p.add_argument("--margin", type=float, default=0.12,
                    help="frame border (fraction) not needed to reach the stage edge")
@@ -63,8 +87,8 @@ def parse_args():
     p.add_argument("--size-far", type=float, default=0.10)
     p.add_argument("--attitude", choices=("hand", "motion"), default="hand",
                    help="hand: body axis follows the hand (pose6d); motion: position only, Unity decides")
-    p.add_argument("--no-gestures", action="store_true", help="always send gesture 0 (free school)")
-    p.add_argument("--gesture-frames", type=int, default=3, help="frames a gesture must last (debounce)")
+    p.add_argument("--gestures", default=DEFAULT_GESTURES, help="gesture definitions (YAML, hot reloaded)")
+    p.add_argument("--no-gestures", action="store_true", help="never send poses / events (pose stays 'none')")
     p.add_argument("--no-mirror", action="store_true", help="do not mirror left/right")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -80,23 +104,12 @@ def dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def extended_fingers(pts):
-    """(index, middle, ring, pinky) flags: extended when the tip is clearly further from the wrist
-    than the PIP joint. Works at any hand orientation; the thumb is ignored."""
-    wrist = pts[WRIST]
-    return tuple(dist(pts[tip], wrist) > dist(pts[pip], wrist) * 1.12 for tip, pip in FINGERS)
-
-
-def classify_gesture(ext):
-    """Raw (undebounced) gesture: GESTURE_* or None when ambiguous (keep the previous one)."""
-    n = sum(ext)
-    if n == 0:
-        return GESTURE_GATHER                   # fist
-    if ext == (True, True, False, False):
-        return GESTURE_ORBIT                    # "V": index + middle
-    if n >= 3:
-        return GESTURE_FREE                     # open hand
-    return None                                 # one finger / other pairs
+def pose_colour(name):
+    """Stable BGR colour per pose name (green for none)."""
+    if name == POSE_NONE:
+        return 0, 255, 0
+    h = zlib.crc32(name.encode("utf-8"))
+    return 80 + h % 176, 80 + (h >> 8) % 176, 80 + (h >> 16) % 176
 
 
 def hand_attitude(pts, palm_size, mirror):
@@ -115,16 +128,49 @@ def hand_attitude(pts, palm_size, mirror):
     return unity_euler_from_matrix(matrix_look_rotation((fx, fy, 0.0), up_hint))
 
 
-def pick_hand(res, want):
-    """Index of the hand to follow, or None. Labels are correct because the frame is mirrored."""
-    best, best_score = None, -1.0
+def assign_sides(res):
+    """{"left": index, "right": index} of the detected hands (person's real hands), plus
+    {side: score}. MediaPipe's handedness assumes a mirrored (selfie) image, and the frame IS
+    flipped before process(), so its labels are the real hands whatever --no-mirror says.
+    Two hands with the same label (happens when they cross or one is unsure): the image
+    position decides; in the selfie image the person's right hand is the one further right."""
+    found = []
     for i, cls in enumerate(res.multi_handedness):
         c = cls.classification[0]
-        if want != "any" and c.label.lower() != want:
-            continue
-        if c.score > best_score:
-            best, best_score = i, c.score
-    return best
+        found.append((i, c.label.lower(), c.score, res.multi_hand_landmarks[i].landmark[WRIST].x))
+    if len(found) == 2 and found[0][1] == found[1][1]:
+        a, b = sorted(found, key=lambda f: f[3])
+        found = [(a[0], "left", a[2], a[3]), (b[0], "right", b[2], b[3])]
+    sides, scores = {}, {}
+    for i, label, score, _ in found:
+        if label in ("left", "right") and score > scores.get(label, -1.0):
+            sides[label], scores[label] = i, score
+    return sides, scores
+
+
+class HandMeasure:
+    """One detected hand: pixel landmarks, palm, stage-normalised position, gesture features."""
+
+    def __init__(self, side, lms, world, w, h, args, mirror, engine):
+        self.side = side
+        self.pts = [px(lm, w, h) for lm in lms]
+        pts = self.pts
+        palm_len = dist(pts[WRIST], pts[MIDDLE_MCP])
+        palm_w = dist(pts[INDEX_MCP], pts[PINKY_MCP]) * PALM_WIDTH_TO_LENGTH
+        self.palm_size = max(palm_len, palm_w)
+        # 3D landmarks for the curl: world landmarks (metres, true 3D) when the model gives them,
+        # else pixel x, y with MediaPipe's relative z (same scale as x).
+        self.pts3d = [(lm.x, lm.y, lm.z) for lm in world] if world is not None else \
+            [(lm.x * w, lm.y * h, lm.z * w) for lm in lms]
+        self.cx = (pts[WRIST][0] + pts[INDEX_MCP][0] + pts[MIDDLE_MCP][0] + pts[PINKY_MCP][0]) / 4.0
+        self.cy = (pts[WRIST][1] + pts[INDEX_MCP][1] + pts[MIDDLE_MCP][1] + pts[PINKY_MCP][1]) / 4.0
+        u, v = self.cx / w, self.cy / h
+        x = remap(u, args.margin, 1.0 - args.margin)
+        self.x = x if mirror else -x
+        self.y = remap(1.0 - v, args.margin, 1.0 - args.margin)
+        self.z = remap(self.palm_size / w, args.size_near, args.size_far)
+        self.features = engine.measure(self.pts, self.palm_size, self.pts3d)
+        self.curl = self.features.curl
 
 
 def main():
@@ -137,16 +183,20 @@ def main():
         raise SystemExit(f"cannot open webcam {args.camera}")
 
     osc = StageOscSender(args.host, args.port)
-    print(f"MediaPipe Hands -> osc://{args.host}:{args.port}  hand={args.hand} attitude={args.attitude} "
-          f"gestures={'off' if args.no_gestures else 'fist = gather, V = orbit'}  Esc to quit")
+    engine = GestureEngine(args.gestures)
+    print(f"MediaPipe Hands -> osc://{args.host}:{args.port}  hand={args.hand} two-hands={args.two_hands} "
+          f"attitude={args.attitude}  Esc to quit")
+    print(f"gestures {'OFF' if args.no_gestures else args.gestures}: {engine.summary()}", flush=True)
 
-    gesture = GESTURE_FREE   # debounced gesture
-    gesture_run, gesture_last = 0, None
+    pose = POSE_NONE
+    last_event = None              # (time, start px, end px, label) for the preview
     last_att = None
     fps_t, fps_n, fps, sent = time.perf_counter(), 0, 0.0, 0
     status = "no hand"
+    two_names = {r.name for r in engine.two_hand_poses}
 
-    with mp_hands.Hands(static_image_mode=False, max_num_hands=1 if args.hand == "any" else 2,
+    # Two hands always (model_complexity 0 keeps it cheap; the second hand only costs when visible).
+    with mp_hands.Hands(static_image_mode=False, max_num_hands=2,
                         model_complexity=0, min_detection_confidence=args.min_confidence,
                         min_tracking_confidence=0.5) as hands:
         try:
@@ -160,34 +210,56 @@ def main():
                 rgb.flags.writeable = False
                 res = hands.process(rgb)
 
+                # Measure every detected hand (real left / right) and send each one.
+                measured, sides = {}, {}
+                if res.multi_hand_landmarks:
+                    sides, _ = assign_sides(res)
+                    world = getattr(res, "multi_hand_world_landmarks", None)
+                    for side, i in sides.items():
+                        wl = world[i].landmark if world and i < len(world) else None
+                        measured[side] = HandMeasure(side, res.multi_hand_landmarks[i].landmark, wl, w, h,
+                                                     args, mirror, engine)
+                for side in ("left", "right"):
+                    hm = measured.get(side)
+                    if hm is not None:
+                        osc.hand(side, True, hm.x, hm.y, hm.z, hm.curl)
+                    else:
+                        osc.hand(side, False)  # tracked 0 once on loss
+                both = len(measured) == 2
+
+                # Primary hand: drives the performer's attitude, single-hand poses and events.
+                if args.hand == "any":
+                    primary = measured.get("right") if both else next(iter(measured.values()), None)
+                else:
+                    primary = measured.get(args.hand)
+
                 found = False
-                idx = pick_hand(res, args.hand) if res.multi_hand_landmarks else None
-                if idx is not None:
-                    lms = res.multi_hand_landmarks[idx].landmark
-                    pts = [px(lm, w, h) for lm in lms]
-                    palm_len = dist(pts[WRIST], pts[MIDDLE_MCP])
-                    palm_w = dist(pts[INDEX_MCP], pts[PINKY_MCP]) * PALM_WIDTH_TO_LENGTH
-                    palm_size = max(palm_len, palm_w)
+                if primary is not None:
+                    pts, palm_size = primary.pts, primary.palm_size
 
-                    # Gesture, debounced: must last gesture_frames frames before it switches.
-                    ext = extended_fingers(pts)
-                    n_ext = sum(ext)
-                    g = classify_gesture(ext)
-                    if g is None:
-                        g = gesture_last if gesture_last is not None else gesture
-                    gesture_run = gesture_run + 1 if g == gesture_last else 1
-                    gesture_last = g
-                    if not args.no_gestures and gesture_run >= args.gesture_frames:
-                        gesture = g
+                    # Named pose (debounced; two-hand rules first) + events, all defined in gestures.yaml.
+                    now = time.perf_counter()
+                    if not args.no_gestures:
+                        pair = {s: m.features for s, m in measured.items()} if both else None
+                        pose, events = engine.update(now, pts, palm_size, mirror, primary.pts3d, hands=pair,
+                                                     primary=primary.features)
+                        for name, ex, ey in events:
+                            osc.event(name, ex, ey, 0.0)
+                            label = name if ex == 0.0 and ey == 0.0 else \
+                                f"{name} {math.degrees(math.atan2(ey, ex)):+.0f} deg"
+                            tip = next((e.tip for e in engine.events if e.name == name and e.tip), None)
+                            a_ = (tip[0] - ex * palm_size * 1.5 * (1 if mirror else -1), tip[1] + ey * palm_size * 1.5) \
+                                if tip else None
+                            last_event = (now, a_, tip, label)
+                            print(f"EVENT {label}", flush=True)
 
-                    cx = (pts[WRIST][0] + pts[INDEX_MCP][0] + pts[MIDDLE_MCP][0] + pts[PINKY_MCP][0]) / 4.0
-                    cy = (pts[WRIST][1] + pts[INDEX_MCP][1] + pts[MIDDLE_MCP][1] + pts[PINKY_MCP][1]) / 4.0
-                    u, v = cx / w, cy / h
-                    x = remap(u, args.margin, 1.0 - args.margin)
-                    if not mirror:
-                        x = -x
-                    y = remap(1.0 - v, args.margin, 1.0 - args.margin)
-                    z = remap(palm_size / w, args.size_near, args.size_far)
+                    # Performer position: the primary hand, or the midpoint of both hands.
+                    if both and args.two_hands == "mid":
+                        l_, r_ = measured["left"], measured["right"]
+                        x, y, z = (l_.x + r_.x) * 0.5, (l_.y + r_.y) * 0.5, (l_.z + r_.z) * 0.5
+                        cx, cy = (l_.cx + r_.cx) * 0.5, (l_.cy + r_.cy) * 0.5
+                    else:
+                        x, y, z, cx, cy = primary.x, primary.y, primary.z, primary.cx, primary.cy
 
                     found = True
                     if args.attitude == "hand":
@@ -202,17 +274,41 @@ def main():
                         osc.pos(x, y, z)
                     sent += 1
                     pitch = f"  pitch {last_att[0]:+.0f}" if args.attitude == "hand" and last_att else ""
-                    status = (f"{GESTURE_NAMES[gesture].upper()}  xyz {x:+.2f} {y:+.2f} {z:+.2f}  "
-                              f"size {palm_size / w:.2f}  fingers {n_ext}{pitch}")
+                    hf = engine.hand
+                    detail = ""
+                    if hf is not None and not args.no_gestures:
+                        gaps = "  ".join(f"gap {a[0]}{b[0]} {hf.gap(a, b):.2f}" for a, b in engine.gap_pairs())
+                        detail = f"  {hf.pattern()}  {gaps}"
+                    curls = "  ".join(f"{s[0].upper()} curl {m.curl:.2f}" for s, m in sorted(measured.items()))
+                    tag = " (2H)" if pose in two_names else ""
+                    status = (f"{pose.upper()}{tag}  xyz {x:+.2f} {y:+.2f} {z:+.2f}  "
+                              f"size {palm_size / w:.2f}  {curls}{detail}{pitch}")
 
                     if not args.no_preview:
-                        mp_draw.draw_landmarks(frame, res.multi_hand_landmarks[idx], mp_hands.HAND_CONNECTIONS)
-                        cv2.circle(frame, (int(cx), int(cy)), 9, GESTURE_COLOURS[gesture], -1)
+                        cv2.circle(frame, (int(cx), int(cy)), 9, pose_colour(pose), -1)
+                        if both and args.two_hands == "mid":
+                            l_, r_ = measured["left"], measured["right"]
+                            cv2.line(frame, (int(l_.cx), int(l_.cy)), (int(r_.cx), int(r_.cy)), pose_colour(pose), 1)
+                        for e in engine.events:  # swipe point while its pose is held: magenta = armed
+                            if e.type == "swipe" and e.tip is not None:
+                                cv2.circle(frame, (int(e.tip[0]), int(e.tip[1])), 7,
+                                           EVENT_COLOUR if e.detector.armed else (128, 128, 128), 2)
                 else:
-                    status = "no hand"
-                    gesture, gesture_run, gesture_last = GESTURE_FREE, 0, None
+                    status = "no hand" if not measured else \
+                        f"no {args.hand} hand  " + "  ".join(f"{s[0].upper()} curl {m.curl:.2f}"
+                                                             for s, m in measured.items())
+                    pose = POSE_NONE
+                    engine.reset()
                 osc.tracked(found)
-                osc.gesture(gesture)
+                osc.pose(pose)
+
+                if not args.no_preview:  # every hand: skeleton + "L 0.45" (curl) at the wrist
+                    for side, i in sides.items():
+                        mp_draw.draw_landmarks(frame, res.multi_hand_landmarks[i], mp_hands.HAND_CONNECTIONS)
+                        hm = measured[side]
+                        wx, wy = hm.pts[WRIST]
+                        cv2.putText(frame, f"{side[0].upper()} {hm.curl:.2f}", (int(wx) - 20, int(wy) + 22),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if hm is primary else (255, 255, 0), 2)
 
                 now = time.perf_counter()
                 fps_n += 1
@@ -220,22 +316,39 @@ def main():
                     fps = fps_n / (now - fps_t)
                     print(f"{fps:5.1f} fps | sent {sent:3d}/s | {status}", flush=True)
                     fps_n, fps_t, sent = 0, now, 0
-                    osc.keep_alive()  # resend tracked + gesture once per second
+                    osc.keep_alive()  # resend tracked + pose + hands once per second
+                    msg = engine.check_reload()
+                    if msg:
+                        print(msg, flush=True)
+                        pose = POSE_NONE
+                        two_names = {r.name for r in engine.two_hand_poses}
                 if not args.no_preview:
                     m = int(args.margin * w), int(args.margin * h)
                     cv2.rectangle(frame, m, (w - m[0], h - m[1]), (90, 90, 90), 1)
-                    cv2.putText(frame, f"{fps:.0f} fps  {status}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                                GESTURE_COLOURS[gesture], 2)
-                    cv2.putText(frame, "open = free   fist = fish gather   V = fish orbit   Esc = quit", (10, h - 12),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                    cv2.putText(frame, f"{fps:.0f} fps  {status}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                                pose_colour(pose), 2)
+                    if pose in two_names:  # two-hand pose: big label
+                        cv2.putText(frame, f"TWO HANDS: {pose}", (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
+                                    pose_colour(pose), 2)
+                    if last_event is not None and now - last_event[0] < 0.8:
+                        _, a, b, label = last_event
+                        if a is not None and b is not None:
+                            cv2.arrowedLine(frame, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), EVENT_COLOUR, 4,
+                                            tipLength=0.25)
+                        cv2.putText(frame, label, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.7, EVENT_COLOUR, 2)
+                    cv2.putText(frame, f"gestures: {os.path.basename(args.gestures)} (save to reload)",
+                                (10, h - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+                    cv2.putText(frame, "Esc = quit", (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
                     cv2.imshow("tracker_mediapipe_hand", frame)
                     if cv2.waitKey(1) == 27:
                         break
         except KeyboardInterrupt:
             pass
         finally:
-            osc.gesture(GESTURE_FREE)
+            osc.pose(POSE_NONE)
             osc.tracked(False)
+            osc.hand("left", False)
+            osc.hand("right", False)
             cap.release()
             cv2.destroyAllWindows()
 

@@ -1,0 +1,98 @@
+# Định nghĩa động tác tay cho tracker_mediapipe_hand.py (đọc bởi gesture_engine.py).
+# Sửa file này rồi Save: tracker tự nạp lại trong ~1 giây, không cần khởi động lại.
+#
+# Tracker gửi sang Unity bằng TÊN:
+#   /stage/pose  s <tên tư thế>            tư thế đang giữ ("none" = không có), gửi khi đổi + mỗi giây
+#   /stage/event s <tên sự kiện> f dx dy dz   sự kiện một lần (dx dy dz = hướng, 0 0 0 nếu không có)
+# Bên Unity: FishBoids > "Gesture bindings" và component GestureTrigger chọn tên nào làm gì.
+#
+# Ngón tay: thumb (cái), index (trỏ), middle (giữa), ring (áp út), pinky (út)
+# Trạng thái: up (duỗi), down (gập), any (sao cũng được; ngón không ghi = any)
+# Khoảng cách (gaps): khoảng cách giữa hai đầu ngón / cỡ lòng bàn tay
+#   (preview hiện giá trị "gap" để chỉnh ngưỡng).
+# Độ cong (curl): 0 = bàn tay duỗi phẳng, 1 = nắm chặt. Trung bình độ gập các khớp (gốc, giữa,
+#   đầu ngón) của 4 ngón trỏ..út, đo bằng góc nên không đổi khi xoay tay hay đưa tay xa/gần.
+#   curl: {min: .., max: ..}        giới hạn độ cong trung bình
+#   curl_spread: {max: ..}          các ngón cong ĐỀU nhau (ngón cong nhất - ngón cong ít nhất)
+#   Preview hiện "L 0.45" / "R 0.47" cạnh mỗi bàn tay để chỉnh ngưỡng.
+
+settings:
+  debounce_frames: 3        # số frame liên tiếp một tư thế phải giữ trước khi được tính
+  finger_ratio: 1.12        # ngón "duỗi" khi đầu ngón xa cổ tay hơn khớp giữa x hệ số này
+  thumb_ratio: 1.05         # tương tự cho ngón cái (đo tới gốc ngón út)
+  unmatched: keep           # tay không khớp tư thế nào: keep = giữ tư thế trước, none = gửi "none"
+  curl_flat_deg: 20         # tổng góc gập 3 khớp của một ngón ứng với curl 0 (tay duỗi tự nhiên)
+  curl_fist_deg: 250        # ... ứng với curl 1 (nắm chặt)
+
+# Tư thế giữ liên tục. Xét từ trên xuống, tư thế ĐẦU TIÊN khớp được chọn.
+poses:
+  cupped:                   # bàn tay cong (khum, nửa nắm như đang ôm quả bóng)
+    curl: {min: 0.30, max: 0.65}   # đặt TRƯỚC fist: tay cong vừa không bị nhận nhầm là nắm tay
+    curl_spread: {max: 0.50}       # 4 ngón cong đều (chữ V / hai ngón khép thì không tính)
+
+  fist:                     # nắm tay (ngón gập hẳn; tay cong vừa đã thành "cupped" ở trên)
+    fingers: {index: down, middle: down, ring: down, pinky: down}
+
+  v:                        # chữ V: trỏ + giữa duỗi, TÁCH ra
+    fingers: {index: up, middle: up, ring: down, pinky: down}
+    gaps:
+      - {fingers: [index, middle], min: 0.32}
+
+  two_together:             # trỏ + giữa duỗi, KHÉP sát (tư thế chuẩn bị vuốt)
+    fingers: {index: up, middle: up, ring: down, pinky: down}
+    gaps:
+      - {fingers: [index, middle], max: 0.32}
+
+  open:                     # xòe tay (3 ngón trở lên, không tính ngón cái)
+    min_fingers_up: 3
+
+  # Ví dụ thêm tư thế mới (bỏ dấu # để bật):
+  # point:                  # chỉ ngón trỏ
+  #   fingers: {index: up, middle: down, ring: down, pinky: down}
+  # rock:                   # trỏ + út (🤘)
+  #   fingers: {index: up, middle: down, ring: down, pinky: up}
+
+# Tư thế HAI TAY: chỉ xét khi thấy cả hai bàn tay, và xét TRƯỚC các tư thế một tay ở trên.
+# left / right = tư thế (tên ở mục poses) mà tay trái / tay phải thật của người phải khớp,
+# "any" = tay đó sao cũng được. Khớp thì tên này được gửi trên /stage/pose.
+two_hand_poses:
+  two_cupped:               # cả hai bàn tay cong: thiên thạch bay lên lơ lửng như không trọng lực
+    left: cupped
+    right: cupped
+
+  # Ví dụ:
+  # two_fists:              # hai tay nắm
+  #   left: fist
+  #   right: fist
+
+# Sự kiện một lần.
+#   type: swipe  -> vuốt nhanh khi đang giữ tư thế "pose"
+#       point:     các đầu ngón dùng để đo (lấy trung điểm)
+#       distance:  quãng đường tối thiểu (tính theo cỡ lòng bàn tay) ...
+#       window:    ... trong khoảng thời gian này (giây)
+#       rearm:     sau một lần vuốt phải giữ yên tay chừng này giây (hoặc đổi tư thế) mới vuốt tiếp
+#       direction: any | left | right | up | down  (chỉ nhận vuốt theo hướng đó, lệch tối đa "cone" độ)
+#   type: hold   -> giữ tư thế "pose" đủ "seconds" giây (bắn một lần mỗi lần vào tư thế)
+events:
+  swipe2:                   # trỏ + giữa khép lại rồi vuốt: cá bơi theo hướng vuốt
+    type: swipe
+    pose: two_together
+    point: [index, middle]
+    distance: 1.2
+    window: 0.3
+    rearm: 0.4
+    direction: any
+
+  # Ví dụ:
+  # fist_hold:              # nắm tay giữ 2 giây
+  #   type: hold
+  #   pose: fist
+  #   seconds: 2.0
+  # swipe2_up:              # chỉ vuốt lên (nên đặt khác pose với swipe2 nếu không muốn bắn cả hai)
+  #   type: swipe
+  #   pose: two_together
+  #   point: [index, middle]
+  #   distance: 1.2
+  #   window: 0.3
+  #   direction: up
+  #   cone: 40

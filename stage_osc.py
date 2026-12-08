@@ -19,11 +19,29 @@ They describe the PERFORMER BODY. Body frame: +Z = head (body axis), +Y = back, 
 How a tracker maps its sensor onto the body is the tracker's business (see the --rest
 option of tracker_aruco_6dof.py).
 
-/stage/performer/gesture (i mode) asks the fish school for a behaviour around the performer:
-    0 = free (normal boids, fish part around the flyer)
-    1 = gather (fist): the school surrounds the performer and follows it
-    2 = orbit (index + middle finger "V"): the school circles around the performer
-Sent on change and repeated once per second; Unity falls back to 0 when it stops arriving.
+/stage/pose (s name) is the hand POSE the tracker recognises, by name, as defined in
+gestures.yaml (e.g. "fist", "v", "two_together", "open"; "none" = no pose / no hand). Sent on
+change and repeated once per second; Unity treats it as "none" when it stops arriving.
+
+/stage/event (s name, f dx, f dy, f dz) is a one-shot EVENT by name, also from gestures.yaml
+(e.g. "swipe2" = index + middle held together and swiped). dx dy dz is a unit direction in the
+same normalised stage frame as the positions (x + = stage right, y + = up, z + = upstage), or
+0 0 0 for events without a direction. Sent once (UDP on localhost), not repeated.
+Unity decides what each name does (FishBoids "Gesture bindings", GestureTrigger components),
+so a new gesture needs no change in this contract.
+
+/stage/hand/left and /stage/hand/right (i tracked, f x, f y, f z, f curl) are the person's two
+hands (real left / right, MediaPipe handedness corrected for mirroring). x y z are normalised
+exactly like /stage/performer/pos (palm centre, palm size for z); curl is 0 = flat open hand ..
+1 = tight fist (mean bend of the index..pinky joints). Sent every processed frame while the hand
+is visible; when it disappears tracked 0 is sent once (with the last x y z curl), and keep_alive()
+resends the last state of each hand once per second. Two separate addresses (no string argument)
+so Unity does not allocate per packet. When BOTH hands are cupped the tracker sends the pose
+"two_cupped" on /stage/pose (gestures.yaml, section two_hand_poses).
+
+Legacy (still accepted by Unity, ignored while /stage/pose arrives):
+/stage/performer/gesture (i mode): 0 = free ("open"), 1 = gather ("fist"), 2 = orbit ("v").
+/stage/performer/swipe (f dx, f dy, f dz): same as /stage/event "swipe2".
 """
 
 import math
@@ -36,7 +54,14 @@ DEFAULT_PORT = 9000
 ADDR_POS = "/stage/performer/pos"          # f x, f y, f z
 ADDR_POSE6D = "/stage/performer/pose6d"    # f x, f y, f z, f pitch, f yaw, f roll
 ADDR_TRACKED = "/stage/performer/tracked"  # i 1 = target visible, 0 = lost
-ADDR_GESTURE = "/stage/performer/gesture"  # i mode (GESTURE_*)
+ADDR_GESTURE = "/stage/performer/gesture"  # i mode (GESTURE_*, legacy)
+ADDR_SWIPE = "/stage/performer/swipe"      # f dx, f dy, f dz (legacy, = event "swipe2")
+ADDR_POSE_NAME = "/stage/pose"             # s name (gestures.yaml pose, "none" = no pose)
+ADDR_EVENT = "/stage/event"                # s name, f dx, f dy, f dz (one-shot, direction or 0 0 0)
+POSE_NONE = "none"
+ADDR_HAND_LEFT = "/stage/hand/left"        # i tracked, f x, f y, f z, f curl (person's real left hand)
+ADDR_HAND_RIGHT = "/stage/hand/right"      # i tracked, f x, f y, f z, f curl (person's real right hand)
+HAND_ADDRESSES = {"left": ADDR_HAND_LEFT, "right": ADDR_HAND_RIGHT}
 ADDR_TIMECODE = "/show/timecode"           # f seconds, s "HH:MM:SS:FF"
 
 GESTURE_FREE, GESTURE_GATHER, GESTURE_ORBIT = 0, 1, 2
@@ -146,17 +171,59 @@ class StageOscSender:
         self.client = SimpleUDPClient(host, port)
         self._last_tracked = None
         self._last_gesture = None
+        self._last_pose = None
+        self._hand_state = {}  # side -> [tracked 0/1, x, y, z, curl] last sent
 
     def keep_alive(self):
-        """Call once per second: the next tracked() / gesture() is resent even if unchanged."""
+        """Call once per second: the next tracked() / gesture() / pose() is resent even if unchanged,
+        and the last state of each hand is resent now (so a lost hand keeps saying tracked 0)."""
         self._last_tracked = None
         self._last_gesture = None
+        self._last_pose = None
+        for side, state in self._hand_state.items():
+            self.client.send_message(HAND_ADDRESSES[side], state)
+
+    def hand(self, side, tracked, x=0.0, y=0.0, z=0.0, curl=0.0):
+        """One hand ("left" / "right"). tracked: sent every call. Not tracked: tracked 0 with the last
+        x y z curl is sent once on loss (then only by keep_alive()); the arguments are ignored."""
+        side = str(side).lower()
+        if side not in HAND_ADDRESSES:
+            raise ValueError(f"hand side '{side}' (use left / right)")
+        last = self._hand_state.get(side)
+        if tracked:
+            state = [1, float(x), float(y), float(z), float(curl)]
+        else:
+            if last is not None and last[0] == 0:
+                return  # loss already reported
+            state = [0] + (last[1:] if last is not None else [0.0, 0.0, 0.0, 0.0])
+        self._hand_state[side] = state
+        self.client.send_message(HAND_ADDRESSES[side], state)
+
+    def pose(self, name):
+        """Current named pose (gestures.yaml), "none" = no pose. Sent on change, plus keep_alive()."""
+        name = str(name) if name else POSE_NONE
+        if name != self._last_pose:
+            self.client.send_message(ADDR_POSE_NAME, name)
+            self._last_pose = name
+
+    def event(self, name, dx=0.0, dy=0.0, dz=0.0):
+        """One named event; (dx, dy, dz) is normalised here, or 0 0 0 for no direction."""
+        n = math.sqrt(dx * dx + dy * dy + dz * dz)
+        d = (dx / n, dy / n, dz / n) if n > 1e-9 else (0.0, 0.0, 0.0)
+        self.client.send_message(ADDR_EVENT, [str(name), float(d[0]), float(d[1]), float(d[2])])
 
     def gesture(self, mode):
         mode = int(mode)
         if mode != self._last_gesture:  # only send on change, plus keep_alive()
             self.client.send_message(ADDR_GESTURE, mode)
             self._last_gesture = mode
+
+    def swipe(self, dx, dy, dz=0.0):
+        """One swipe event: the fish school swims along (dx, dy, dz) (normalised here)."""
+        n = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if n < 1e-9:
+            return
+        self.client.send_message(ADDR_SWIPE, [float(dx / n), float(dy / n), float(dz / n)])
 
     def tracked(self, visible):
         flag = 1 if visible else 0

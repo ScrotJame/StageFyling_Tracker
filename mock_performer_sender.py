@@ -8,7 +8,18 @@ tuned at the desk.
     python mock_performer_sender.py --path vertical             # rise / sink, body upright
     python mock_performer_sender.py --attitude upright          # always upright
     python mock_performer_sender.py --attitude flying           # always horizontal (old behaviour)
-    python mock_performer_sender.py --gesture cycle             # fish school: free -> gather -> orbit
+    python mock_performer_sender.py --pose cycle                # /stage/pose: open -> fist -> v
+    python mock_performer_sender.py --pose rock                 # any pose name from gestures.yaml
+    python mock_performer_sender.py --swipe-every 5             # event swipe2: right, up, left, down, ...
+    python mock_performer_sender.py --swipe-every 5 --swipe-event my_swipe
+    python mock_performer_sender.py --hands                     # two hands + curl, pose two_cupped
+    python mock_performer_sender.py --hands --hands-period 8    # faster curl cycle
+
+--hands simulates the two hands of the hand tracker: /stage/hand/left and /stage/hand/right
+(tracked, x, y, z, curl) on both sides of the flight path (the performer = their midpoint, as
+tracker_mediapipe_hand.py does), with a curl cycle: open -> both cupped (pose "two_cupped", the
+asteroids levitate) -> right fist ("fist") -> open. The pose is derived from the curls with the
+gestures.yaml thresholds and replaces --pose.
 
 --attitude auto (default) mirrors PerformerMotion's rule for position-only trackers:
 upright while hovering or moving mostly vertically, horizontal (head first) when
@@ -20,8 +31,11 @@ import math
 import random
 import time
 
-from stage_osc import (DEFAULT_HOST, DEFAULT_PORT, GESTURE_FREE, GESTURE_GATHER, GESTURE_NAMES, GESTURE_ORBIT,
-                       StageOscSender, clamp, matrix_from_unity_euler, unity_euler_from_matrix)
+from stage_osc import (DEFAULT_HOST, DEFAULT_PORT, POSE_NONE, StageOscSender, clamp, matrix_from_unity_euler,
+                       unity_euler_from_matrix)
+
+LEGACY_POSES = {"free": "open", "gather": "fist", "orbit": "v"}  # old --gesture values
+POSE_CYCLE = ("open", "fist", "v")
 
 # Normalised units -> metres (half of the 12 x 8 x 6 m stage minus margins), only used to
 # judge speeds in the attitude rule the same way Unity does.
@@ -98,6 +112,43 @@ def path(name, t):
     return (x, y, z), (vx, vy, vz)
 
 
+CUPPED_BAND = (0.30, 0.65)  # same as gestures.yaml poses.cupped.curl
+# Curl cycle for --hands: (phase 0..1, left curl, right curl), smoothly interpolated.
+HAND_CURL_KEYS = ((0.00, 0.08, 0.08), (0.25, 0.08, 0.08), (0.33, 0.48, 0.50), (0.65, 0.48, 0.50),
+                  (0.72, 0.10, 0.92), (0.88, 0.10, 0.92), (0.96, 0.08, 0.08), (1.00, 0.08, 0.08))
+
+
+def hand_curls(t, period):
+    """(left curl, right curl) at time t for the --hands curl cycle (smoothstep between keys)."""
+    ph = (t / period) % 1.0
+    for (p0, l0, r0), (p1, l1, r1) in zip(HAND_CURL_KEYS, HAND_CURL_KEYS[1:]):
+        if ph <= p1:
+            k = _smoothstep(p0, p1, ph) if p1 > p0 else 1.0
+            wob = 0.03 * math.sin(t * 2.3)  # a living hand never holds perfectly still
+            return clamp(l0 + (l1 - l0) * k + wob, 0.0, 1.0), clamp(r0 + (r1 - r0) * k - wob, 0.0, 1.0)
+    return HAND_CURL_KEYS[-1][1], HAND_CURL_KEYS[-1][2]
+
+
+def hands_pose(cl, cr):
+    """Pose name the tracker would send for these curls (gestures.yaml thresholds)."""
+    lo, hi = CUPPED_BAND
+    if lo <= cl <= hi and lo <= cr <= hi:
+        return "two_cupped"
+    return "open" if cr < lo else "fist" if cr > hi else "cupped"
+
+
+def hand_positions(t, centre, cl, cr):
+    """Left / right hand (x, y, z) around the performer point; cupped hands come closer (a ball)."""
+    x, y, z = centre
+    spread_l = 0.30 - 0.10 * clamp(cl * 2.0, 0.0, 1.0) + 0.05 * math.sin(t * 1.3)
+    spread_r = 0.30 - 0.10 * clamp(cr * 2.0, 0.0, 1.0) + 0.05 * math.sin(t * 1.1 + 0.8)
+    dy = 0.08 * math.sin(t * 0.9)
+    dz = 0.05 * math.sin(t * 0.7)
+    left = (clamp(x - spread_l), clamp(y + dy), clamp(z + dz))
+    right = (clamp(x + spread_r), clamp(y - dy), clamp(z - dz))
+    return left, right
+
+
 class MockView:
     """Front view of the stage (x right, y up) with the path, drawn with OpenCV (demo only)."""
 
@@ -160,9 +211,17 @@ def main():
     p.add_argument("--attitude", choices=("auto", "flying", "upright"), default="auto",
                    help="auto: upright when hovering / moving vertically, horizontal when flying across "
                         "(default); flying: always horizontal (old behaviour); upright: always upright")
-    p.add_argument("--gesture", choices=("free", "gather", "orbit", "cycle"), default="free",
-                   help="fish school gesture (/stage/performer/gesture); cycle = free -> gather -> orbit")
-    p.add_argument("--gesture-period", type=float, default=8.0, help="seconds per gesture with --gesture cycle")
+    p.add_argument("--pose", "--gesture", dest="pose", default="open",
+                   help="pose name sent as /stage/pose (any name from gestures.yaml); cycle = open -> fist -> v")
+    p.add_argument("--pose-period", "--gesture-period", dest="pose_period", type=float, default=8.0,
+                   help="seconds per pose with --pose cycle")
+    p.add_argument("--swipe-every", type=float, default=0.0,
+                   help="send a swipe /stage/event every N seconds (right, up, left, down, ...); 0 = never")
+    p.add_argument("--swipe-event", default="swipe2", help="event name used by --swipe-every")
+    p.add_argument("--hands", action="store_true",
+                   help="also send /stage/hand/left + /stage/hand/right with a curl cycle; the pose follows "
+                        "the curls (open -> two_cupped -> fist) and replaces --pose")
+    p.add_argument("--hands-period", type=float, default=12.0, help="seconds per --hands curl cycle")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--view", action="store_true",
@@ -175,11 +234,12 @@ def main():
     t0 = time.perf_counter()
     nxt = t0
     auto = AutoAttitude()
-    fixed_gesture = {"free": GESTURE_FREE, "gather": GESTURE_GATHER, "orbit": GESTURE_ORBIT}.get(args.gesture)
-    cycle = (GESTURE_FREE, GESTURE_GATHER, GESTURE_ORBIT)
-    last_gesture, keep_alive_t = None, t0
+    fixed_pose = None if args.pose == "cycle" else LEGACY_POSES.get(args.pose, args.pose)
+    last_pose, keep_alive_t = None, t0
+    swipes = (((1.0, 0.0), "right"), ((0.0, 1.0), "up"), ((-1.0, 0.0), "left"), ((0.0, -1.0), "down"))
+    swipe_n, swipe_t = 0, t0
     print(f"mock performer -> osc://{args.host}:{args.port}  ({args.rate:.0f} Hz, path {args.path}, "
-          f"attitude {args.attitude})  Ctrl+C to quit")
+          f"attitude {args.attitude}{', two hands' if args.hands else ''})  Ctrl+C to quit")
     try:
         while True:
             t = (time.perf_counter() - t0) * args.speed
@@ -198,7 +258,8 @@ def main():
                     pitch, yaw, roll = auto.update(v_m, period)
 
             j, aj = args.jitter, args.angle_jitter
-            if random.random() >= args.dropout:
+            visible = random.random() >= args.dropout
+            if visible:
                 osc.pose6d(
                     clamp(x + random.gauss(0, j)), clamp(y + random.gauss(0, j)), clamp(z + random.gauss(0, j)),
                     pitch + random.gauss(0, aj), yaw + random.gauss(0, aj), roll + random.gauss(0, aj),
@@ -207,11 +268,28 @@ def main():
             else:
                 osc.tracked(False)
             now = time.perf_counter()
-            g = fixed_gesture if fixed_gesture is not None else cycle[int((now - t0) / args.gesture_period) % 3]
-            if g != last_gesture:
-                print(f"gesture: {GESTURE_NAMES[g]}", flush=True)
-                last_gesture = g
-            osc.gesture(g)
+            hand_pose = None
+            if args.hands:  # two hands around the performer point (its midpoint), curl cycle
+                th = now - t0
+                cl, cr = hand_curls(th, args.hands_period)
+                for side, (hx, hy, hz), c in zip(("left", "right"), hand_positions(t, (x, y, z), cl, cr), (cl, cr)):
+                    if visible:
+                        osc.hand(side, True, clamp(hx + random.gauss(0, j)), clamp(hy + random.gauss(0, j)),
+                                 clamp(hz + random.gauss(0, j)), clamp(c + random.gauss(0, j), 0.0, 1.0))
+                    else:
+                        osc.hand(side, False)
+                hand_pose = hands_pose(cl, cr)  # kept through dropouts (Unity holds the pose anyway)
+            g = hand_pose if hand_pose is not None else fixed_pose if fixed_pose is not None else \
+                POSE_CYCLE[int((now - t0) / args.pose_period) % len(POSE_CYCLE)]
+            if g != last_pose:
+                print(f"pose: {g}" + (f"   (curl L {cl:.2f} R {cr:.2f})" if args.hands else ""), flush=True)
+                last_pose = g
+            osc.pose(g)
+            if args.swipe_every > 0.0 and now - swipe_t >= args.swipe_every:
+                (sx, sy), name = swipes[swipe_n % len(swipes)]
+                osc.event(args.swipe_event, sx, sy, 0.0)
+                print(f"event: {args.swipe_event} {name}", flush=True)
+                swipe_n, swipe_t = swipe_n + 1, now
             if now - keep_alive_t >= 1.0:
                 osc.keep_alive()
                 keep_alive_t = now
@@ -221,8 +299,11 @@ def main():
             nxt += period
             time.sleep(max(0.0, nxt - time.perf_counter()))
     except KeyboardInterrupt:
-        osc.gesture(GESTURE_FREE)
+        osc.pose(POSE_NONE)
         osc.tracked(False)
+        if args.hands:
+            osc.hand("left", False)
+            osc.hand("right", False)
 
 
 if __name__ == "__main__":
