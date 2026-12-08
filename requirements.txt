@@ -1,0 +1,9 @@
+# StageFlying Desk PoC - CPU-only tracker (0 MB VRAM)
+# ArUco lives in the main OpenCV wheel since 4.7 (cv2.aruco.ArucoDetector);
+# do NOT install opencv-python and opencv-contrib-python side by side.
+opencv-python>=4.8
+numpy>=1.24
+python-osc>=1.8
+# MediaPipe wheels lag behind new Python releases: if pip cannot find one for
+# your interpreter, run tracker_mediapipe_lite.py from a Python 3.10-3.12 venv.
+mediapipe>=0.10.14
