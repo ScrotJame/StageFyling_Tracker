@@ -259,5 +259,54 @@ class TestCueDirectorUdpProxy(unittest.TestCase):
         self.assertTrue(tcs and max(tcs) <= 59.75 + 1e-6)
 
 
+class TestDryRunRehearsalScenarios(unittest.TestCase):
+    def test_happy_and_blackout_rehearsal_schedules_through_cue_engine(self):
+        from dry_run_rehearsal import rehearsal_frame
+
+        # 1. Happy scenario: live triggers hit all 3 cues, noisy misfires get blocked
+        eng_happy = CueEngine(ROOT_CUES)
+        happy_out = []
+        last_sent_pose = None
+        prev_t = -0.01
+        for i in range(0, 6000):
+            t = i * 0.01
+            tracked, (x, y, z), pose, due_events = rehearsal_frame("happy", t, prev_t)
+            prev_t = t
+            eng_happy.on_tracked(tracked)
+            eng_happy.on_position(x, y, z)
+            happy_out.extend((t, a.kind, a.name, a.reason) for a in eng_happy.step(t))
+            if pose != last_sent_pose:
+                acts, _ = eng_happy.on_pose(t, pose)
+                happy_out.extend((t, a.kind, a.name, a.reason) for a in acts)
+                last_sent_pose = pose
+            for ev in due_events:
+                acts, _ = eng_happy.on_event(t, *ev)
+                happy_out.extend((t, a.kind, a.name, a.reason) for a in acts)
+
+        reasons = [r for _, _, _, r in happy_out]
+        self.assertTrue(any(r.startswith("live:space_levitate_asteroids") for r in reasons))
+        self.assertTrue(any(r.startswith("live:ocean_gather_or_orbit_fish") for r in reasons))
+        self.assertEqual(len([1 for _, k, n, r in happy_out if k == "event" and n == "swipe2"]), 2)
+        self.assertFalse(any(r.startswith("fallback:") for r in reasons))
+        self.assertGreaterEqual(len(eng_happy.blocked_log), 4)
+
+        # 2. Blackout scenario: all 3 fallbacks rescue the show
+        eng_blk = CueEngine(ROOT_CUES)
+        blk_reasons = []
+        prev_t = -0.01
+        for i in range(0, 6000):
+            t = i * 0.01
+            tracked, (x, y, z), pose, _ = rehearsal_frame("blackout", t, prev_t)
+            prev_t = t
+            eng_blk.on_tracked(tracked)
+            eng_blk.on_position(x, y, z)
+            blk_reasons.extend(a.reason for a in eng_blk.step(t))
+        self.assertEqual([r for r in blk_reasons if r.startswith("fallback:")], [
+            "fallback:space_levitate_asteroids",
+            "fallback:ocean_gather_or_orbit_fish",
+            "fallback:ocean_fish_swipe_climax",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

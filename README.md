@@ -12,6 +12,11 @@ Phần tracker Python của PoC StageFlying: đọc webcam trên CPU (ArUco 6-Do
 | `gesture_engine.py` | Đo bàn tay và áp luật trong `gestures.yaml` |
 | `mock_performer_sender.py` | Giả lập người bay, không cần webcam (`--view`, `--speed 0`, `--pose cycle`, `--swipe-every 5`, `--hands`) |
 | `mock_timecode_sender.py` | Giả lập OSC timecode cho show |
+| `show_cues.yaml` | **Kịch bản Cue 60s** (cửa sổ chờ, vùng an toàn, Fallback) khớp `TL_Show_60s` |
+| `cue_engine.py` | Máy trạng thái `PoseCue` / `EventCue`, khóa vùng cánh gà & hot-reload `show_cues.yaml` |
+| `cue_director.py` | Proxy OSC gác cổng (`:9001 → :9000` Unity) + đồng hồ `/show/timecode` 30 Hz + phím tắt kỹ thuật viên |
+| `dry_run_rehearsal.py` | Giả lập diễn tập 60s (`--scenario happy \| blackout \| manual`) gửi vào `:9001` |
+| `test_step1_dry_run.py` | Bộ kiểm thử tự động Bước 1 (`unittest`, chạy `< 1s` không cần mở Unity) |
 | `artnet_monitor.py` | Xem gói Art-Net |
 | `latency_probe.py` | Đo độ trễ OSC → Spout |
 
@@ -99,3 +104,26 @@ Thử không cần webcam (Unity nhận cả hai tay, độ cong và tư thế):
 python mock_performer_sender.py --hands                    # chu kỳ 12 s: xòe -> hai tay cong (two_cupped) -> nắm tay phải -> xòe
 python mock_performer_sender.py --hands --hands-period 8   # nhanh hơn
 ```
+
+## Test Bước 1: Kịch bản 60s với CueDirector (chưa cần Camera / Máy chiếu)
+
+1. **Chạy kiểm thử tự động (chưa cần mở Unity):**
+
+```powershell
+.\.venv.3.11\Scripts\python.exe -m unittest test_step1_dry_run.py -v
+```
+
+2. **Diễn tập trực quan 60 giây cùng Unity (`TL_Show_60s`):**
+   - Trong Unity (`Main_StageFlying_PoC_HDRP`), bấm **`F2`** mở `Live Control Panel`, chuyển sang **`Mode: Timeline 60s`** và **`Clock: OscTimecode`**.
+   - Mở 2 cửa sổ PowerShell:
+
+```powershell
+# Terminal 1: bật CueDirector (nhận OSC thô ở :9001, lọc & phát timecode sang Unity :9000)
+.\.venv.3.11\Scripts\python.exe cue_director.py
+
+# Terminal 2: chạy kịch bản diễn tập gửi vào :9001 (happy | blackout | manual)
+.\.venv.3.11\Scripts\python.exe dry_run_rehearsal.py --scenario happy
+```
+
+- Phím tắt trên cửa sổ `cue_director.py`: **`Space`** (Pause/Resume), **`R`** (Reset về `00:00`), **`1`–`3`** (kích hoạt tay cứu hộ từng Cue), **`O`** (nhả nóng về `open`), **`Q` / `Esc`** (thoát).
+- Chế độ mặc định `--once` dừng phát `/show/timecode` tại `59.75s` để Unity tự `Pause()` êm ở cuối cảnh Ocean mà không nhảy ngược về `00:00` cảnh Space (thêm `--loop` nếu muốn chạy lặp vòng).
