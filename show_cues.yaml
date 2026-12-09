@@ -1,0 +1,53 @@
+# Kịch bản Cue 60 giây khớp với Timeline TL_Show_60s bên Unity (Step 1 Dry-Run).
+# Sửa file này rồi Save: cue_director.py tự nạp lại trong ~1 giây (file lỗi sẽ giữ bản cũ).
+#
+# Chương trình trên Unity (TL_Show_60s.playable):
+#   00:00 - 00:20  Space   (sao, mặt trăng, thiên thạch)
+#   00:20 - 00:25  Portal  (vòng chuyển cảnh Space -> Ocean)
+#   00:25 - 01:00  Ocean   (đáy biển, bọt khí, đàn cá, tia sáng nước)
+
+settings:
+  length_sec: 60.0
+  stop_at_sec: 59.75          # dừng trước 60.0s ở chế độ --once để tránh Repeat(tc + age, 60) nhảy về 0
+  fps: 30
+  default_pose: open          # pose gửi sang Unity khi không có PoseCue nào ACTIVE
+  require_tracked: true
+  global_safe_zone:           # ngoài vùng này (2 rìa cánh gà, sát sàn) -> khóa tín hiệu live
+    x: [-0.85, 0.85]
+    y: [-0.85, 1.00]
+    z: [-1.00, 1.00]
+
+cues:
+  # Chương 1: SPACE (00:00 - 00:20) | 00:00 - 00:06 là Intro khóa toàn bộ lệnh
+  - id: space_levitate_asteroids
+    type: pose
+    arm_window: [6.0, 11.0]   # mở cửa sổ chờ từ giây 06.0 đến 11.0
+    hold_until: 18.0          # đúng 18.0s tự nhả về "open" trước khi vào Portal (20s)
+    hold_mode: latch
+    accept_poses: [two_cupped]
+    fallback_pose: two_cupped # tới 11.0s chưa thấy -> tự nâng thiên thạch từ 11.0s đến 18.0s
+    zone:
+      x: [-0.70, 0.70]        # yêu cầu người diễn đã bước vào vùng giữa màn chiếu
+
+  # Chương 2: PORTAL (00:20 - 00:25) | Không khai báo cue -> tự động LOCKED toàn bộ pose/event
+
+  # Chương 3a: OCEAN - Triệu hồi & xoay đàn cá (00:28 - 00:38; 25s-28s khóa ngắn cho cá xuất hiện)
+  - id: ocean_gather_or_orbit_fish
+    type: pose
+    arm_window: [28.0, 32.0]
+    hold_until: 38.0
+    hold_mode: latch
+    accept_poses: [fist, v]   # nắm tay (Gather) hoặc chữ V / giơ tay (Orbit)
+    fallback_pose: v          # tới 32.0s chưa có -> tự bật Orbit xoay quanh người tới 38.0s
+
+  # Chương 3b: OCEAN - Vung tay phóng đàn cá cao trào (00:38 - 00:52; 52s-60s khóa Outro)
+  - id: ocean_fish_swipe_climax
+    type: event
+    window: [38.0, 52.0]
+    accept_events: [swipe2]
+    cooldown_sec: 2.5
+    max_fires: 3
+    fallback:
+      at: 44.0                # tới giây 44.0 chưa có cú vuốt hợp lệ nào -> tự bắn 1 cú chéo lên
+      event: swipe2
+      dir: [0.8, 0.6, 0.0]
