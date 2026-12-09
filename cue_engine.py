@@ -50,8 +50,10 @@ class BlockedNotice:
 
 
 def normalize_dir(dx: float, dy: float, dz: float) -> tuple[float, float, float]:
-    n = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if n < 1e-9:
+    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+        return (0.0, 0.0, 0.0)
+    n = math.hypot(dx, dy, dz)
+    if n < 1e-9 or not math.isfinite(n):
         return (0.0, 0.0, 0.0)
     return (dx / n, dy / n, dz / n)
 
@@ -80,7 +82,7 @@ def _in_zone(pos: tuple[float, float, float], zone: dict[str, tuple[float, float
         return True
     coords = {"x": pos[0], "y": pos[1], "z": pos[2]}
     for axis, (lo, hi) in zone.items():
-        if coords[axis] < lo or coords[axis] > hi:
+        if not (lo <= coords[axis] <= hi):
             return False
     return True
 
@@ -353,6 +355,17 @@ class CueEngine:
                 if t < cue.t_start:
                     cue.state = "LOCKED"
                 elif t >= cue.t_end:
+                    if (cue.state == "ARMED" and cue.fallback is not None and not cue.fallback_fired
+                            and cue.fire_count == 0 and t >= cue.fallback["at"]):
+                        cue.fallback_fired = True
+                        cue.fire_count += 1
+                        cue.last_fire_time = t
+                        actions.append(OutAction(
+                            "event",
+                            cue.fallback["event"],
+                            cue.fallback["dir"],
+                            reason=f"fallback:{cue.id}",
+                        ))
                     cue.state = "DONE"
                 else:
                     cue.state = "ARMED"

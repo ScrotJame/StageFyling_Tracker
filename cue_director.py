@@ -19,6 +19,7 @@ Operator hotkeys (Windows console):
 """
 
 import argparse
+import math
 import os
 import threading
 import time
@@ -42,9 +43,10 @@ DEFAULT_CUES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "show_cu
 
 def _safe_float(val, default: float = 0.0) -> float:
     try:
-        return float(val)
+        v = float(val)
     except (TypeError, ValueError):
         return default
+    return v if math.isfinite(v) else default
 
 
 class CueDirectorApp:
@@ -178,6 +180,8 @@ class CueDirectorApp:
         if t < 0.0:
             return
         with self._lock:
+            if self.finished:
+                return
             fps = self.engine.settings["fps"]
             stop_at = self.engine.settings["stop_at_sec"]
             if not self.loop and t >= stop_at:
@@ -187,6 +191,10 @@ class CueDirectorApp:
                 self.osc.pose(self.engine.settings["default_pose"])
                 self.osc.timecode(t, fps)
                 self.finished = True
+                self._log(
+                    f"[{stop_at:05.2f}s] SHOW FINISHED (--once stopped at {stop_at:.2f}s; "
+                    f"Unity OscTimecode will pause cleanly)"
+                )
                 return
             self.current_t = t
             self._emit_actions(self.engine.step(t))
@@ -273,7 +281,8 @@ class CueDirectorApp:
                 msg = self.engine.check_reload()
                 if msg:
                     self._log(msg)
-                self.osc.client.send_message(ADDR_POSE_NAME, self.engine.current_pose)
+                self.osc.keep_alive()
+                self.osc.pose(self.engine.current_pose)
                 tag = " [PAUSED]" if self.paused else ""
                 self._log(self.engine.status_line(self.current_t) + tag)
             return True

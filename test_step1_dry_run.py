@@ -308,5 +308,161 @@ class TestDryRunRehearsalScenarios(unittest.TestCase):
         ])
 
 
+class TestFinalReviewRegressions(unittest.TestCase):
+    def test_event_cue_fallback_at_window_end_fires(self):
+        cfg = """
+cues:
+  - id: end_fb
+    type: event
+    window: [10.0, 20.0]
+    accept_events: [swipe2]
+    fallback: {at: 20.0, event: swipe2, dir: [1, 0, 0]}
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as f:
+            f.write(cfg)
+            p = f.name
+        try:
+            eng = CueEngine(p)
+            eng.step(10.0)
+            eng.step(19.5)
+            acts = eng.step(20.0)
+            self.assertEqual([(a.kind, a.name, a.reason) for a in acts], [("event", "swipe2", "fallback:end_fb")])
+            self.assertEqual(eng.step(20.5), [])
+        finally:
+            os.remove(p)
+
+    def test_nan_and_inf_rejected_in_spatial_direction_and_udp(self):
+        import math
+        from cue_engine import normalize_dir
+        from cue_director import CueDirectorApp
+
+        eng = CueEngine(ROOT_CUES)
+        eng.on_tracked(True)
+        eng.on_position(float("nan"), 0.0, 0.0)
+        self.assertEqual(eng.spatial_check(), "safe_zone")
+        self.assertEqual(normalize_dir(float("nan"), 1.0, 0.0), (0.0, 0.0, 0.0))
+        ux, uy, uz = normalize_dir(1e200, 1e200, 0.0)
+        self.assertTrue(all(math.isfinite(v) for v in (ux, uy, uz)))
+        self.assertAlmostEqual(math.hypot(ux, uy, uz), 1.0, places=5)
+
+        received = []
+        lock = threading.Lock()
+
+        def on_msg(addr, *args):
+            with lock:
+                received.append((addr, args))
+
+        disp = Dispatcher()
+        disp.set_default_handler(on_msg)
+        unity_srv = ThreadingOSCUDPServer(("127.0.0.1", 0), disp)
+        unity_port = unity_srv.server_address[1]
+        threading.Thread(target=unity_srv.serve_forever, daemon=True).start()
+
+        app = CueDirectorApp(ROOT_CUES, listen_port=0, unity_port=unity_port, clock="external", loop=False, quiet=True)
+        app.start_server()
+        raw = SimpleUDPClient("127.0.0.1", app.listen_port)
+        try:
+            raw.send_message(ADDR_TIMECODE, [float("nan"), "00:00:00:00"])
+            raw.send_message(ADDR_TRACKED, float("nan"))
+            raw.send_message(ADDR_HAND_LEFT, [float("nan"), 0.0, 0.0, 0.0, 0.0])
+            raw.send_message(ADDR_EVENT, ["swipe2", float("nan"), float("inf"), 0.0])
+            time.sleep(0.05)
+            self.assertTrue(math.isfinite(app.current_t))
+            self.assertEqual(app.current_t, 0.0)
+        finally:
+            raw._sock.close()
+            app.stop_server()
+            unity_srv.shutdown()
+            unity_srv.server_close()
+
+    def test_external_clock_once_clamps_and_ignores_post_finish_packets(self):
+        from cue_director import CueDirectorApp
+
+        received = []
+        lock = threading.Lock()
+
+        def on_msg(addr, *args):
+            with lock:
+                received.append((addr, args))
+
+        disp = Dispatcher()
+        disp.set_default_handler(on_msg)
+        unity_srv = ThreadingOSCUDPServer(("127.0.0.1", 0), disp)
+        unity_port = unity_srv.server_address[1]
+        threading.Thread(target=unity_srv.serve_forever, daemon=True).start()
+
+        app = CueDirectorApp(ROOT_CUES, listen_port=0, unity_port=unity_port, clock="external", loop=False, quiet=True)
+        app.start_server()
+        raw = SimpleUDPClient("127.0.0.1", app.listen_port)
+        try:
+            raw.send_message(ADDR_TIMECODE, [59.80, "00:00:59:24"])  # triggers finish & clamps to 59.75
+            raw.send_message(ADDR_TIMECODE, [59.90, "00:00:59:27"])  # post-finish -> must be ignored
+            raw.send_message(ADDR_TIMECODE, [0.10, "00:00:00:03"])   # external loop wrap -> must be ignored
+            time.sleep(0.05)
+            self.assertTrue(app.finished)
+            self.assertAlmostEqual(app.current_t, 59.75, places=4)
+        finally:
+            raw._sock.close()
+            app.stop_server()
+            unity_srv.shutdown()
+            unity_srv.server_close()
+
+        tcs = [args[0] for a, args in received if a == ADDR_TIMECODE]
+        self.assertEqual(len(tcs), 1)
+        self.assertAlmostEqual(tcs[0], 59.75, places=4)
+
+    def test_valid_hot_reload_resyncs_last_pose_and_tracked_keepalive_forwards(self):
+        from cue_director import CueDirectorApp
+
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as f:
+            with open(ROOT_CUES, encoding="utf-8") as src:
+                f.write(src.read())
+            tmp_cues = f.name
+
+        received = []
+        lock = threading.Lock()
+
+        def on_msg(addr, *args):
+            with lock:
+                received.append((addr, args))
+
+        disp = Dispatcher()
+        disp.set_default_handler(on_msg)
+        unity_srv = ThreadingOSCUDPServer(("127.0.0.1", 0), disp)
+        unity_port = unity_srv.server_address[1]
+        threading.Thread(target=unity_srv.serve_forever, daemon=True).start()
+
+        app = CueDirectorApp(tmp_cues, listen_port=0, unity_port=unity_port, clock="internal", loop=False, quiet=True)
+        app.start_server()
+        raw = SimpleUDPClient("127.0.0.1", app.listen_port)
+        try:
+            t0 = 2000.0
+            app.reset_clock(t0, start_sec=0.0)
+            raw.send_message(ADDR_TRACKED, 1)
+            time.sleep(0.03)
+            # Trigger Space fallback -> Unity receives "two_cupped"
+            app.tick(t0 + 11.2)
+            time.sleep(0.03)
+            # Touch YAML to trigger valid hot-reload at next 1s keep-alive boundary
+            os.utime(tmp_cues, (time.time() + 5.0, time.time() + 5.0))
+            app.tick(t0 + 12.5)
+            # Send tracked=1 keep-alive from upstream after keep_alive boundary
+            raw.send_message(ADDR_TRACKED, 1)
+            # Advance to trigger two_cupped fallback immediately after reload (without waiting 1s keep-alive!)
+            app.tick(t0 + 12.6)
+            time.sleep(0.05)
+        finally:
+            raw._sock.close()
+            app.stop_server()
+            unity_srv.shutdown()
+            unity_srv.server_close()
+            os.remove(tmp_cues)
+
+        poses = [args[0] for a, args in received if a == ADDR_POSE_NAME]
+        tracked_pkts = [args[0] for a, args in received if a == ADDR_TRACKED]
+        self.assertGreaterEqual(poses.count("two_cupped"), 2, f"expected two_cupped re-emitted after reload, got {poses}")
+        self.assertGreaterEqual(len(tracked_pkts), 2, f"expected tracked keep-alive forwarded, got {tracked_pkts}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
