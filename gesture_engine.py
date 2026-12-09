@@ -49,7 +49,8 @@ CURL_CHAINS = {"index": (5, 6, 7, 8), "middle": (9, 10, 11, 12), "ring": (13, 14
                "pinky": (17, 18, 19, 20)}
 
 DEFAULT_SETTINGS = {"debounce_frames": 2, "two_hand_grace_sec": 0.25, "finger_ratio": 1.12, "thumb_ratio": 1.05,
-                    "unmatched": "keep", "curl_flat_deg": 20.0, "curl_fist_deg": 250.0}
+                    "unmatched": "keep", "curl_flat_deg": 20.0, "curl_fist_deg": 250.0,
+                    "gap_hysteresis": 0.04}
 
 
 def _dist(a, b):
@@ -161,7 +162,8 @@ class PoseRule:
         if unknown:
             raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
 
-    def match(self, h):
+    def match(self, h, slack=0.0):
+        """slack widens the gap limits (hysteresis for the pose already held)."""
         if any(h.up[f] != want for f, want in self.fingers.items()):
             return False
         if self.min_up is not None and h.n_up < self.min_up:
@@ -170,7 +172,7 @@ class PoseRule:
             return False
         for a, b, lo, hi in self.gaps:
             g = h.gap(a, b)
-            if (lo is not None and g < lo) or (hi is not None and g > hi):
+            if (lo is not None and g < lo - slack) or (hi is not None and g > hi + slack):
                 return False
         return _in_range(h.curl, self.curl) and _in_range(h.curl_spread, self.curl_spread)
 
@@ -417,13 +419,23 @@ class GestureEngine:
                 return r.name
         return None
 
-    def update(self, t, pts, palm_size, mirror, pts3d=None, hands=None, primary=None):
+    def update(self, t, pts, palm_size, mirror, pts3d=None, hands=None, primary=None, clipped=False):
         """Returns (pose, [(event name, dx, dy), ...]).
         pts / palm_size / pts3d: the primary hand (single-hand poses, events); primary: its already
         measured HandFeatures (skips measuring again). hands: {"left": HandFeatures, "right": ..}
-        when both are visible -> two_hand_poses are checked first."""
+        when both are visible -> two_hand_poses are checked first.
+        clipped: the primary hand touches the image border (landmarks are guesses) -> keep the
+        current pose, fire nothing."""
         h = self.hand = primary if primary is not None else HandFeatures(pts, palm_size, self.settings, pts3d)
         self.hands = hands or {}
+        if clipped:
+            self._raw_last, self._raw_run = None, 0
+            self.raw_two_hand = None
+            for e in self.events:  # forget the swipe path, keep armed / fired state
+                if e.type == "swipe":
+                    e.detector.hist.clear()
+                    e.tip = None
+            return self.pose, []
         self.raw_two_hand = self.classify_two(self.hands)
         grace = max(0.0, float(self.settings.get("two_hand_grace_sec", 0.0)))
         if self.raw_two_hand is not None:
@@ -435,7 +447,12 @@ class GestureEngine:
             # Hold an active two-hand pose briefly across 1-hand dropouts or occlusion jitter.
             raw = self.pose
         else:
-            raw = self.classify(h)
+            held = self._rules.get(self.pose)
+            slack = float(self.settings["gap_hysteresis"])
+            if held is not None and held.gaps and held.match(h, slack):
+                raw = self.pose  # stay on v / two_together while the gap hovers at the limit
+            else:
+                raw = self.classify(h)
         if raw is None:
             keep = str(self.settings["unmatched"]).lower() == "keep"
             raw = (self._raw_last if self._raw_last is not None else self.pose) if keep else NONE

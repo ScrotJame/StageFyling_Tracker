@@ -85,6 +85,8 @@ def parse_args():
                    help="MediaPipe Hands complexity: 0 = fast lite (default), 1 = more accurate 3D curl")
     p.add_argument("--hand-grace", type=float, default=0.25,
                    help="seconds to hold a hand across brief MediaPipe dropouts before reporting lost")
+    p.add_argument("--edge-margin", type=float, default=0.01,
+                   help="hold the pose when a landmark is this close to the image border (-1 = off)")
     p.add_argument("--margin", type=float, default=0.12,
                    help="frame border (fraction) not needed to reach the stage edge")
     # Palm size as a fraction of the image width: near -> z = -1 (downstage), far -> z = +1
@@ -174,6 +176,9 @@ class HandMeasure:
         self.x = x if mirror else -x
         self.y = remap(1.0 - v, args.margin, 1.0 - args.margin)
         self.z = remap(self.palm_size / w, args.size_near, args.size_far)
+        # a landmark on / outside the border means part of the hand is cut off
+        e = args.edge_margin
+        self.clipped = e >= 0 and any(not (e < lm.x < 1 - e and e < lm.y < 1 - e) for lm in lms)
         self.features = engine.measure(self.pts, self.palm_size, self.pts3d)
         self.curl = self.features.curl
 
@@ -277,7 +282,7 @@ def main():
                     if not args.no_gestures:
                         pair = {s: m.features for s, m in effective.items()} if both else None
                         pose, events = engine.update(now, pts, palm_size, mirror, primary.pts3d, hands=pair,
-                                                     primary=primary.features)
+                                                     primary=primary.features, clipped=primary.clipped)
                         for name, ex, ey in events:
                             osc.event(name, ex, ey, 0.0)
                             label = name if ex == 0.0 and ey == 0.0 else \
@@ -317,6 +322,8 @@ def main():
                         detail = f"  {hf.pattern()}  {gaps}"
                     curls = "  ".join(f"{s[0].upper()} curl {m.curl:.2f}" for s, m in sorted(effective.items()))
                     tag = " (2H)" if pose in two_names else ""
+                    if primary.clipped:
+                        tag += " [EDGE]"
                     status = (f"{pose.upper()}{tag}  xyz {x:+.2f} {y:+.2f} {z:+.2f}  "
                               f"size {palm_size / w:.2f}  {curls}{detail}{pitch}")
 

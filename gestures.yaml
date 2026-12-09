@@ -27,9 +27,6 @@ settings:
 
 # Tư thế giữ liên tục. Xét từ trên xuống, tư thế ĐẦU TIÊN khớp được chọn.
 poses:
-  cupped:                   # bàn tay cong (khum, nửa nắm như đang ôm quả bóng)
-    curl: {min: 0.24, max: 0.72}   # đặt TRƯỚC fist: tay cong vừa không bị nhận nhầm là nắm tay
-    curl_spread: {max: 0.65}       # nới nhẹ độ lệch giữa các ngón khi ngửa lòng bàn tay nâng lên
 
   fist:                     # nắm tay (ngón gập hẳn; tay cong vừa đã thành "cupped" ở trên)
     fingers: {index: down, middle: down, ring: down, pinky: down}
@@ -37,12 +34,16 @@ poses:
   v:                        # chữ V: trỏ + giữa duỗi, TÁCH ra
     fingers: {index: up, middle: up, ring: down, pinky: down}
     gaps:
-      - {fingers: [index, middle], min: 0.32}
+      - {fingers: [index, middle], min: 0.25}
 
   two_together:             # trỏ + giữa duỗi, KHÉP sát (tư thế chuẩn bị vuốt)
     fingers: {index: up, middle: up, ring: down, pinky: down}
     gaps:
-      - {fingers: [index, middle], max: 0.32}
+      - {fingers: [index, middle], max: 0.17}
+
+  cupped:                   # bàn tay cong (khum, nửa nắm như đang ôm quả bóng)
+    curl: {min: 0.24, max: 0.72}   # đặt TRƯỚC fist: tay cong vừa không bị nhận nhầm là nắm tay
+    curl_spread: {max: 0.35}       # nới nhẹ độ lệch giữa các ngón khi ngửa lòng bàn tay nâng lên
 
   open:                     # xòe tay (3 ngón trở lên, không tính ngón cái)
     min_fingers_up: 3
