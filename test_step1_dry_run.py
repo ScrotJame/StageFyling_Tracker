@@ -2,10 +2,17 @@
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 
+from pythonosc.dispatcher import Dispatcher
+from pythonosc.osc_server import ThreadingOSCUDPServer
+from pythonosc.udp_client import SimpleUDPClient
+
 from cue_engine import CueEngine
+from stage_osc import (ADDR_EVENT, ADDR_HAND_LEFT, ADDR_POSE6D, ADDR_POSE_NAME, ADDR_TIMECODE,
+                       ADDR_TRACKED)
 
 ROOT_CUES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "show_cues.yaml")
 
@@ -193,6 +200,63 @@ class TestCueStateMachines(unittest.TestCase):
         self.assertEqual([(a.kind, a.name) for a in rewind_acts], [("pose", "open")])
         # Cue 1 fallback can fire again at 11.0s on the new loop
         self.assertEqual([(a.kind, a.name) for a in self.eng.step(11.0)], [("pose", "two_cupped")])
+
+
+class TestCueDirectorUdpProxy(unittest.TestCase):
+    def test_udp_passthrough_gating_malformed_event_and_59_75_clamp(self):
+        from cue_director import CueDirectorApp
+
+        received = []
+        lock = threading.Lock()
+
+        def on_msg(addr, *args):
+            with lock:
+                received.append((addr, args))
+
+        disp = Dispatcher()
+        disp.set_default_handler(on_msg)
+        unity_srv = ThreadingOSCUDPServer(("127.0.0.1", 0), disp)
+        unity_port = unity_srv.server_address[1]
+        t_srv = threading.Thread(target=unity_srv.serve_forever, daemon=True)
+        t_srv.start()
+
+        app = CueDirectorApp(ROOT_CUES, listen_port=0, unity_port=unity_port, clock="internal", loop=False, quiet=True)
+        app.start_server()
+        in_port = app.listen_port
+        raw = SimpleUDPClient("127.0.0.1", in_port)
+        try:
+            t0 = 1000.0
+            app.reset_clock(t0, start_sec=0.0)
+            app.tick(t0)  # t = 0.0s
+            raw.send_message(ADDR_TRACKED, 1)
+            raw.send_message(ADDR_POSE6D, [0.1, 0.2, 0.0, -90.0, 180.0, 0.0])
+            raw.send_message(ADDR_HAND_LEFT, [1, -0.1, 0.2, 0.0, 0.45])
+            raw.send_message(ADDR_EVENT, ["swipe2", 1.0, 0.0, 0.0])  # blocked at t=0.0s
+            raw.send_message(ADDR_EVENT, ["swipe2"])                 # malformed short args: must not crash
+            time.sleep(0.05)
+
+            # Advance clock to t = 40.0s (inside ocean_fish_swipe_climax)
+            app.tick(t0 + 40.0)
+            raw.send_message(ADDR_EVENT, ["swipe2", 0.0, 1.0, 0.0])  # allowed at t=40.0s
+            time.sleep(0.05)
+
+            # Advance past 60s in --once mode -> timecode must clamp at 59.75s and stop
+            still_running = app.tick(t0 + 61.0)
+            self.assertFalse(still_running)
+            time.sleep(0.05)
+        finally:
+            raw._sock.close()
+            app.stop_server()
+            unity_srv.shutdown()
+            unity_srv.server_close()
+
+        addrs = [a for a, _ in received]
+        self.assertIn(ADDR_POSE6D, addrs)
+        self.assertIn(ADDR_HAND_LEFT, addrs)
+        events = [args for a, args in received if a == ADDR_EVENT]
+        self.assertEqual(len([e for e in events if e[1:] == (0.0, 1.0, 0.0)]), 1)
+        tcs = [args[0] for a, args in received if a == ADDR_TIMECODE]
+        self.assertTrue(tcs and max(tcs) <= 59.75 + 1e-6)
 
 
 if __name__ == "__main__":
