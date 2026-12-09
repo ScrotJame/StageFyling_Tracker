@@ -194,6 +194,8 @@ class CueEngine:
         self.performer_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.current_pose: str = DEFAULT_SETTINGS["default_pose"]
         self.blocked_log: deque[BlockedNotice] = deque(maxlen=100)
+        self._initialized: bool = False
+        self._last_t: float | None = None
         self._load()
 
     def _load(self) -> None:
@@ -286,3 +288,208 @@ class CueEngine:
         if not _in_zone(self.performer_pos, cue_zone):
             return "cue_zone"
         return None
+
+    def _record_block(self, t: float, kind: str, name: str, reason: str) -> BlockedNotice:
+        notice = BlockedNotice(t=t, kind=kind, name=name, reason=reason)
+        self.blocked_log.append(notice)
+        return notice
+
+    def _active_pose_cue(self) -> PoseCue | None:
+        for cue in self.cues:
+            if isinstance(cue, PoseCue) and cue.state == "ACTIVE":
+                return cue
+        return None
+
+    def reset(self) -> list[OutAction]:
+        for cue in self.cues:
+            cue.reset_state()
+        self._last_t = None
+        default_pose = self.settings["default_pose"]
+        if self.current_pose != default_pose:
+            self.current_pose = default_pose
+            return [OutAction("pose", default_pose, reason="reset")]
+        return []
+
+    def step(self, t: float) -> list[OutAction]:
+        actions: list[OutAction] = []
+        default_pose = self.settings["default_pose"]
+
+        if self._last_t is not None and t < self._last_t - 1.0:
+            actions.extend(self.reset())
+        self._last_t = t
+
+        if not self._initialized:
+            self._initialized = True
+            self.current_pose = default_pose
+            if not any(a.kind == "pose" and a.name == default_pose for a in actions):
+                actions.append(OutAction("pose", default_pose, reason="default"))
+
+        for cue in self.cues:
+            if isinstance(cue, PoseCue):
+                if cue.state == "ACTIVE":
+                    if t >= cue.effective_until:
+                        cue.state = "DONE"
+                        cue.active_pose = None
+                        if self._active_pose_cue() is None and self.current_pose != default_pose:
+                            self.current_pose = default_pose
+                            actions.append(OutAction("pose", default_pose, reason=f"release:{cue.id}"))
+                elif cue.state == "LOCKED":
+                    if t >= cue.hold_until:
+                        cue.state = "DONE"
+                    elif t >= cue.t_arm:
+                        cue.state = "ARMED"
+                if cue.state == "ARMED":
+                    if t >= cue.hold_until:
+                        cue.state = "DONE"
+                    elif t >= cue.t_fallback and cue.fallback_pose is not None:
+                        cue.state = "ACTIVE"
+                        cue.source = "fallback"
+                        cue.active_pose = cue.fallback_pose
+                        cue.effective_until = cue.hold_until
+                        if self.current_pose != cue.fallback_pose:
+                            self.current_pose = cue.fallback_pose
+                            actions.append(OutAction("pose", cue.fallback_pose, reason=f"fallback:{cue.id}"))
+            elif isinstance(cue, EventCue):
+                if t < cue.t_start:
+                    cue.state = "LOCKED"
+                elif t >= cue.t_end:
+                    cue.state = "DONE"
+                else:
+                    cue.state = "ARMED"
+                    if (cue.fallback is not None and not cue.fallback_fired
+                            and cue.fire_count == 0 and t >= cue.fallback["at"]):
+                        cue.fallback_fired = True
+                        cue.fire_count += 1
+                        cue.last_fire_time = t
+                        actions.append(OutAction(
+                            "event",
+                            cue.fallback["event"],
+                            cue.fallback["dir"],
+                            reason=f"fallback:{cue.id}",
+                        ))
+        return actions
+
+    def on_pose(self, t: float, name: str) -> tuple[list[OutAction], BlockedNotice | None]:
+        name = str(name)
+        default_pose = self.settings["default_pose"]
+
+        # Neutral poses ("open" / "none") only release a live-mode cue; in latch mode they are ignored.
+        if name in (default_pose, "none"):
+            active = self._active_pose_cue()
+            if active is not None and active.hold_mode == "live" and active.source == "live":
+                active.state = "ARMED" if t < active.hold_until else "DONE"
+                active.active_pose = None
+                if self.current_pose != default_pose:
+                    self.current_pose = default_pose
+                    return [OutAction("pose", default_pose, reason=f"release_live:{active.id}")], None
+            return [], None
+
+        target = None
+        for cue in self.cues:
+            if not isinstance(cue, PoseCue):
+                continue
+            if cue.state == "ACTIVE" and t < cue.effective_until and name in cue.accept_poses:
+                target = cue
+                break
+            if cue.state in ("LOCKED", "ARMED") and cue.t_arm <= t < cue.hold_until and name in cue.accept_poses:
+                target = cue
+                break
+
+        if target is None:
+            return [], self._record_block(t, "pose", name, "outside_window")
+
+        spatial_err = self.spatial_check(target.zone)
+        if spatial_err is not None:
+            return [], self._record_block(t, "pose", name, spatial_err)
+
+        target.state = "ACTIVE"
+        target.source = "live"
+        target.active_pose = name
+        target.effective_until = max(target.effective_until, target.hold_until)
+        if self.current_pose != name:
+            self.current_pose = name
+            return [OutAction("pose", name, reason=f"live:{target.id}")], None
+        return [], None
+
+    def on_event(
+        self,
+        t: float,
+        name: str,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+    ) -> tuple[list[OutAction], BlockedNotice | None]:
+        name = str(name)
+        target = None
+        for cue in self.cues:
+            if isinstance(cue, EventCue) and cue.t_start <= t < cue.t_end and name in cue.accept_events:
+                target = cue
+                break
+
+        if target is None:
+            return [], self._record_block(t, "event", name, "outside_window")
+
+        spatial_err = self.spatial_check(target.zone)
+        if spatial_err is not None:
+            return [], self._record_block(t, "event", name, spatial_err)
+
+        if target.fire_count >= target.max_fires:
+            return [], self._record_block(t, "event", name, "max_fires")
+
+        if target.last_fire_time is not None and (t - target.last_fire_time) < target.cooldown_sec:
+            return [], self._record_block(t, "event", name, "cooldown")
+
+        direction = normalize_dir(float(dx), float(dy), float(dz))
+        target.state = "ARMED"
+        target.fire_count += 1
+        target.last_fire_time = t
+        return [OutAction("event", name, direction, reason=f"live:{target.id}")], None
+
+    def manual_trigger(self, t: float, index_1based: int) -> list[OutAction]:
+        if index_1based < 1 or index_1based > len(self.cues):
+            return []
+        cue = self.cues[index_1based - 1]
+        if isinstance(cue, PoseCue):
+            for other in self.cues:
+                if isinstance(other, PoseCue) and other is not cue and other.state == "ACTIVE":
+                    other.state = "DONE"
+                    other.active_pose = None
+            pose_name = cue.fallback_pose or cue.accept_poses[0]
+            cue.state = "ACTIVE"
+            cue.source = "manual"
+            cue.active_pose = pose_name
+            cue.effective_until = max(cue.hold_until, t + 5.0)
+            self.current_pose = pose_name
+            return [OutAction("pose", pose_name, reason=f"manual:{cue.id}")]
+        if isinstance(cue, EventCue):
+            ev_name = cue.fallback["event"] if cue.fallback else cue.accept_events[0]
+            ev_dir = cue.fallback["dir"] if cue.fallback else (0.0, 0.0, 0.0)
+            cue.fire_count += 1
+            cue.last_fire_time = t
+            return [OutAction("event", ev_name, ev_dir, reason=f"manual:{cue.id}")]
+        return []
+
+    def panic_open(self, t: float) -> list[OutAction]:
+        default_pose = self.settings["default_pose"]
+        for cue in self.cues:
+            if isinstance(cue, PoseCue) and cue.state == "ACTIVE":
+                cue.state = "DONE"
+                cue.active_pose = None
+        if self.current_pose != default_pose:
+            self.current_pose = default_pose
+            return [OutAction("pose", default_pose, reason="panic_open")]
+        return []
+
+    def status_line(self, t: float) -> str:
+        mm = int(t // 60)
+        ss = t % 60.0
+        parts = []
+        for idx, cue in enumerate(self.cues, 1):
+            tag = cue.state
+            if isinstance(cue, PoseCue) and cue.state == "ACTIVE":
+                tag = f"ACTIVE({cue.source}:{cue.active_pose})"
+            elif isinstance(cue, EventCue) and cue.fire_count > 0:
+                tag = f"{cue.state}({cue.fire_count}/{cue.max_fires})"
+            parts.append(f"{idx}:{cue.id}={tag}")
+        trk = "TRK" if self.performer_tracked else "NO-TRK"
+        return f"{mm:02d}:{ss:05.2f} | {trk} | pose={self.current_pose} | " + "  ".join(parts)

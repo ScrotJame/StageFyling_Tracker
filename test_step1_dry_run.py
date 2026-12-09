@@ -77,5 +77,123 @@ cues:
         self.assertIsNone(eng.spatial_check(space_zone))
 
 
+class TestCueStateMachines(unittest.TestCase):
+    def setUp(self):
+        self.eng = CueEngine(ROOT_CUES)
+
+    def test_tc1_anti_false_positive_across_all_chapters(self):
+        self.eng.on_tracked(True)
+        self.eng.on_position(0.0, 0.0, 0.0)
+        misfires = [
+            (3.0, "pose", "two_cupped"),   # Space intro locked
+            (9.0, "event", "swipe2"),      # Space blocks ocean swipe
+            (22.5, "pose", "two_cupped"),  # Portal locked
+            (22.5, "event", "swipe2"),     # Portal locked
+            (26.5, "pose", "two_cupped"),  # Ocean intro locked
+            (42.0, "pose", "two_cupped"),  # Ocean swipe window blocks space pose
+            (55.0, "event", "swipe2"),     # Ocean outro locked
+        ]
+        for t, kind, name in misfires:
+            self.eng.step(t)
+            if kind == "pose":
+                acts, blk = self.eng.on_pose(t, name)
+            else:
+                acts, blk = self.eng.on_event(t, name, 1.0, 0.0, 0.0)
+            self.assertEqual(acts, [], f"unexpected output at t={t} for {name}")
+            self.assertIsNotNone(blk, f"expected block notice at t={t} for {name}")
+
+    def test_tc2_happy_path_latch_pose_upgrade_and_fallback_cancellation(self):
+        self.eng.on_tracked(True)
+        self.eng.on_position(0.0, 0.1, 0.0)
+        self.eng.step(7.5)
+        acts, blk = self.eng.on_pose(7.5, "two_cupped")
+        self.assertIsNone(blk)
+        self.assertEqual([(a.kind, a.name) for a in acts], [("pose", "two_cupped")])
+        # Performer drops hand pose at 9.0s -> latch holds two_cupped; 11.0s fallback does NOT re-fire
+        acts_drop, _ = self.eng.on_pose(9.0, "open")
+        self.assertEqual(acts_drop, [])
+        self.assertEqual(self.eng.step(11.5), [])
+        self.assertEqual(self.eng.current_pose, "two_cupped")
+        # Auto-release at 18.0s
+        self.assertEqual([(a.kind, a.name) for a in self.eng.step(18.0)], [("pose", "open")])
+        # Ocean pose cue: fist at 29.0s, upgraded to v at 34.0s, released at 38.0s
+        self.eng.step(29.0)
+        acts_f, _ = self.eng.on_pose(29.0, "fist")
+        self.assertEqual([(a.kind, a.name) for a in acts_f], [("pose", "fist")])
+        acts_v, _ = self.eng.on_pose(34.0, "v")
+        self.assertEqual([(a.kind, a.name) for a in acts_v], [("pose", "v")])
+        self.assertEqual(self.eng.step(32.5), [])
+        self.assertEqual([(a.kind, a.name) for a in self.eng.step(38.0)], [("pose", "open")])
+        # Ocean swipe: live hits at 40.0s and 46.0s cancel 44.0s fallback
+        self.eng.step(40.0)
+        acts_s1, blk1 = self.eng.on_event(40.0, "swipe2", 3.0, 4.0, 0.0)
+        self.assertIsNone(blk1)
+        self.assertAlmostEqual(acts_s1[0].direction[0], 0.6, places=5)
+        self.assertAlmostEqual(acts_s1[0].direction[1], 0.8, places=5)
+        self.assertEqual(self.eng.step(44.2), [])
+        acts_s2, blk2 = self.eng.on_event(46.0, "swipe2", -1.0, 0.0, 0.0)
+        self.assertIsNone(blk2)
+        self.assertEqual(acts_s2[0].direction, (-1.0, 0.0, 0.0))
+
+    def test_tc3_full_blackout_fallbacks_fire_when_untracked(self):
+        # performer_tracked stays False for all 60s
+        fired = []
+        for step_i in range(0, 6000):
+            t = step_i * 0.01
+            for a in self.eng.step(t):
+                fired.append((round(t, 2), a.kind, a.name, tuple(round(v, 3) for v in a.direction)))
+        self.assertEqual(fired, [
+            (0.0, "pose", "open", (0.0, 0.0, 0.0)),
+            (11.0, "pose", "two_cupped", (0.0, 0.0, 0.0)),
+            (18.0, "pose", "open", (0.0, 0.0, 0.0)),
+            (32.0, "pose", "v", (0.0, 0.0, 0.0)),
+            (38.0, "pose", "open", (0.0, 0.0, 0.0)),
+            (44.0, "event", "swipe2", (0.8, 0.6, 0.0)),
+        ])
+
+    def test_tc4_cooldown_max_fires_and_wing_mute_zone(self):
+        self.eng.on_tracked(True)
+        self.eng.step(39.0)
+        # Wing mute zone at x = -0.90
+        self.eng.on_position(-0.90, 0.0, 0.0)
+        acts, blk = self.eng.on_event(39.0, "swipe2", 1.0, 0.0, 0.0)
+        self.assertEqual(acts, [])
+        self.assertEqual(blk.reason, "safe_zone")
+        # Move center stage, rapid bursts test 2.5s cooldown and max_fires=3
+        self.eng.on_position(0.0, 0.0, 0.0)
+        a1, b1 = self.eng.on_event(40.0, "swipe2", 1.0, 0.0, 0.0)
+        self.assertEqual(len(a1), 1)
+        for t_spam in (40.5, 41.2, 42.0):
+            a_s, b_s = self.eng.on_event(t_spam, "swipe2", 1.0, 0.0, 0.0)
+            self.assertEqual(a_s, [])
+            self.assertEqual(b_s.reason, "cooldown")
+        a2, _ = self.eng.on_event(43.0, "swipe2", 1.0, 0.0, 0.0)
+        a3, _ = self.eng.on_event(46.0, "swipe2", 1.0, 0.0, 0.0)
+        self.assertEqual(len(a2), 1)
+        self.assertEqual(len(a3), 1)
+        a4, b4 = self.eng.on_event(49.0, "swipe2", 1.0, 0.0, 0.0)
+        self.assertEqual(a4, [])
+        self.assertEqual(b4.reason, "max_fires")
+
+    def test_tc5_manual_override_holds_5s_past_hold_until_and_rewind_resets(self):
+        # Untracked at t=20.0s (Portal): manual override cue 1 (space_levitate_asteroids, hold_until=18.0)
+        self.eng.step(20.0)
+        acts = self.eng.manual_trigger(20.0, 1)
+        self.assertEqual([(a.kind, a.name) for a in acts], [("pose", "two_cupped")])
+        # Must NOT immediately drop back to open at 21.0s; releases at 25.0s (20.0 + 5.0)
+        self.assertEqual(self.eng.step(21.0), [])
+        self.assertEqual(self.eng.current_pose, "two_cupped")
+        self.assertEqual([(a.kind, a.name) for a in self.eng.step(25.0)], [("pose", "open")])
+        # Manual override cue 3 at t=25.5s (LOCKED & untracked) fires swipe2 immediately
+        acts_e = self.eng.manual_trigger(25.5, 3)
+        self.assertEqual([(a.kind, a.name) for a in acts_e], [("event", "swipe2")])
+        # External timecode backwards jump (25.0s -> 0.5s) resets cues and releases any active pose
+        self.eng.manual_trigger(26.0, 1)
+        rewind_acts = self.eng.step(0.5)
+        self.assertEqual([(a.kind, a.name) for a in rewind_acts], [("pose", "open")])
+        # Cue 1 fallback can fire again at 11.0s on the new loop
+        self.assertEqual([(a.kind, a.name) for a in self.eng.step(11.0)], [("pose", "two_cupped")])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
