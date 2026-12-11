@@ -122,6 +122,39 @@ class SwipeTests(unittest.TestCase):
         self.assertLess(events[0][1], -0.9)
 
 
+class GapTests(unittest.TestCase):
+    """Stale detector / hold state after a frame gap (camera outage) must not fire cues."""
+
+    def test_swipe_not_fired_across_gap(self):
+        engine = BodyEngine(YAML_PATH)
+        events = []
+        for i in range(5):
+            _, ev, _ = engine.update(i / FPS, body(lw=REST["lw"], rw=(-1.5, -0.5)))
+            events += ev
+        # 1 s later the arm is 2 shoulder widths away: a swipe distance, but not within the window
+        _, ev, _ = engine.update(1.0 + 4 / FPS, body(lw=REST["lw"], rw=(0.5, -0.5)))
+        events += ev
+        self.assertEqual(events, [])
+
+    def test_hold_not_fired_on_first_frame_after_gap(self):
+        fd, path = tempfile.mkstemp(suffix=".yaml")
+        os.close(fd)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("poses:\n  v: {when: {left_above_head: true, right_above_head: true}}\n"
+                        "events:\n  v_hold: {type: hold, pose: v, seconds: 2.0}\n")
+            engine = BodyEngine(path)
+            names = []
+            for i in range(60):  # 1 s holding "v", hold not yet due
+                _, ev, _ = engine.update(i / FPS, body(**V))
+                names += [e[0] for e in ev]
+            _, ev, _ = engine.update(1.0 + 3.0, body(**V))  # camera was gone for 3 s
+            names += [e[0] for e in ev]
+            self.assertEqual(names, [])
+        finally:
+            os.remove(path)
+
+
 class YamlTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

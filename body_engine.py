@@ -133,6 +133,7 @@ class BodyEventRule:
                 raise ValueError(f"events.{name}: swipe needs distance and window")
             distance, window = float(spec["distance"]), float(spec["window"])
             rearm = float(spec.get("rearm", 0.4))
+            self.window = window
             self.detectors = {side: SwipeDetector(distance, window, rearm) for side in SIDES}
         elif self.type == "hold":
             if self.pose is None or "seconds" not in spec:
@@ -203,6 +204,7 @@ class BodyEngine:
     def reset(self):
         self.pose = NONE
         self.pose_since = None
+        self._last_t = None
         self._candidate, self._count = None, 0
         for e in self.events:
             e.reset()
@@ -216,6 +218,9 @@ class BodyEngine:
     def update(self, t, points, to_wall=None):
         """One frame. Returns (pose, events, feats); see the module doc."""
         to_wall = to_wall or _image_to_up
+        if self._last_t is not None and t - self._last_t > self._gap_limit():
+            self._after_gap(t)
+        self._last_t = t
         feats = measure(points)
         if feats["S"] is None:
             raw = NONE  # body lost
@@ -238,6 +243,19 @@ class BodyEngine:
             if ev is not None:
                 events.append(ev)
         return self.pose, events, feats
+
+    def _gap_limit(self):
+        """Longest silence (s) after which swipe history / hold timers are stale."""
+        windows = [e.window for e in self.events if e.type == "swipe"]
+        return max(windows) if windows else 0.5
+
+    def _after_gap(self, t):
+        """Frames were missing (camera outage): drop swipe history, restart hold timing.
+        The debounced pose is kept; a pose change is still handled by the debounce."""
+        for e in self.events:
+            e.reset()
+        if self.pose_since is not None:
+            self.pose_since = t
 
     def _hold(self, e, t):
         if e.fired or self.pose != e.pose or self.pose_since is None:
