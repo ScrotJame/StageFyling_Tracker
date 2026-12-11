@@ -1,7 +1,7 @@
 # Thiết kế Mức 2 – Phần A + D: Tracker đứng trước màn chiếu & chế độ máy chiếu Unity
 
 - **Ngày:** 11/12/2026
-- **Trạng thái:** đã duyệt từng phần qua brainstorming, chờ duyệt bản viết
+- **Trạng thái:** đã triển khai phần A + D (11/12/2026); nghiệm thu #1, #6 đạt, #2–#5 chờ người
 - **Tài liệu gốc:** [`../../level2_projector_setup_and_testing.md`](../../level2_projector_setup_and_testing.md), [`../../sensor_fusion_and_cue_timing.md`](../../sensor_fusion_and_cue_timing.md)
 - **Repo bị ảnh hưởng:** `PythonTracker_CPU` (tracker, engine, test) và `StageFlying` (Unity: chế độ máy chiếu, test EditMode)
 
@@ -257,3 +257,17 @@ Unity EditMode `ProjectorModeTests.cs`:
 | Phòng tối làm webcam tự tăng phơi sáng, tụt FPS | Nhòe khi vung tay | `--exposure` khóa tay + đèn rọi xiên từ cánh gà |
 | Camera không đặt đúng chỗ máy chiếu sau này | Hiệu ứng lệch khỏi tay khi người đứng xa tường | Ghi rõ trong USER_GUIDE; hiệu chỉnh lại khi lắp máy chiếu |
 | `swipe2` bắn nhầm khi vẫy chào | Cướp cò | Đo ở bài test 5; xử lý bằng CueDirector (phần B) |
+
+## 8. Điều chỉnh khi lập kế hoạch và triển khai
+
+Ghi lại các điểm khác với mục 1–7 (chi tiết trong kế hoạch, mục "Lệch so với spec"):
+
+1. **Clamp curl ở receiver.** `OscPerformerReceiver.OnHand` từng `Mathf.Clamp01(curl)`, nên −1 bị nuốt thành 0. Đã sửa: giá trị âm giữ thành `CurlUnknown = -1`.
+2. **Lực tay `AsteroidField` theo đường nhìn.** `AsteroidField.MapHand` đặt lực tay theo hộp riêng (`handBoxCenter + Normalised × handBoxExtents`), không qua `StageCoordinateMapper`. Ở chế độ máy chiếu (`useViewRayHands`), vị trí tay được chiếu dọc tia nhìn từ `Cam_LED` tới độ sâu của hộp tay.
+3. **Chữ ASCII trên preview.** Font Hershey của OpenCV không vẽ được dấu tiếng Việt, nên cảnh báo là `NOT CALIBRATED - press C` thay cho "CHƯA HIỆU CHỈNH".
+4. **`--max-seconds`.** Tracker có thêm cờ này để chạy thử tự động (smoke test).
+5. **Mất hình camera ≥ 0,5 s:** tracker gửi untracked một lần, lặp lại mỗi giây, reset engine và tiếp tục thử đọc (thêm khi review).
+6. **`projector_calib.load`:** file hỏng cấu trúc báo `ValueError` (thêm khi review).
+7. **Hướng swipe** tính trên ánh xạ không kẹp ±1,5; vị trí gửi đi vẫn kẹp.
+8. **Độ sâu ánh xạ** dùng `StageCameraRig.RestingFlightPlaneDistance()` (mặt phẳng bay ở `planeZ`) + `max(0,5; backGap + 0,05)` m, thay cho `FlightPlaneDistance` lúc chạy (giá trị này đổi theo `followPerformerDepth`). Scene hiện tại: 13,50 m.
+9. **Chạy khô trong Editor:** project bật domain reload khi vào Play, nên `StageArgs.EditorOverride` đặt trước Play bị xóa. Dùng ô `forceInEditor` trên `ProjectorMode`. Bản Build không bị ảnh hưởng.
