@@ -109,7 +109,7 @@ python mock_performer_sender.py --hands --hands-period 8   # nhanh hơn
 1. Dán khung băng dính **đúng tỉ lệ 16:9** (ví dụ 3,0 × 1,69 m) lên tường. Đặt webcam **ở chỗ sẽ treo máy chiếu**, nhìn trọn khung.
 2. Hiệu chỉnh: `.venv-mp\Scripts\python tracker_stage_projector.py --calibrate`, click 4 góc theo thứ tự trên-trái → trên-phải → dưới-phải → dưới-trái, Enter để lưu.
 3. Chạy: `.venv-mp\Scripts\python tracker_stage_projector.py` (phòng tối: thêm `--exposure -6`; dưới 25 fps: `--model 0`).
-4. Unity: `StageFlying.exe -sfProjector` (thêm `-sfProjectorGrid` để hiện dấu góc và chấm tay khi test).
+4. Unity: `StageFlying.exe -sfProjector` (thêm `-sfProjectorGrid` để hiện dấu góc và chấm tay khi test). (có sau khi làm Task 5–8 phía Unity)
 5. Chỉnh ngưỡng động tác trong `body_gestures.yaml` theo giá trị hiện trên preview.
 
 Test không cần camera: `python -m unittest test_body_engine test_projector_calib -v`.

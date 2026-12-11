@@ -69,6 +69,9 @@ Task 10 phải ghi các điểm này vào spec và log:
 2. `AsteroidField.MapHand` đặt lực tay theo hộp riêng (`handBoxCenter + Normalised × handBoxExtents`) và tính lực theo **khoảng cách 3D**, không qua `StageCoordinateMapper`. Ở chế độ máy chiếu, vị trí tay được chiếu dọc tia nhìn từ `Cam_LED` tới độ sâu của hộp tay (quy tắc 10 của AGENTS.md: tương tác theo đường nhìn). Thực hiện ở Task 7.
 3. Preview OpenCV (font Hershey) không vẽ được dấu tiếng Việt, nên cảnh báo hiển thị là `NOT CALIBRATED - press C` thay cho "CHƯA HIỆU CHỈNH".
 4. Tracker có thêm cờ `--max-seconds` để agent chạy thử tự động (smoke test).
+5. Tracker mất hình camera ≥ 0,5 s: gửi untracked (tracked 0, hai tay 0, pose none) một lần, lặp lại mỗi giây trong lúc mất, reset engine; tiếp tục thử đọc (thêm khi review).
+6. `projector_calib.load`: file hỏng cấu trúc -> `ValueError` (thêm khi review).
+7. Hướng swipe tính trên ánh xạ không kẹp ±1,5 (vị trí gửi đi vẫn kẹp).
 
 ---
 
