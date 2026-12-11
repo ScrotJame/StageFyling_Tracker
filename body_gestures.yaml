@@ -1,0 +1,51 @@
+# Động tác THÂN NGƯỜI cho tracker_stage_projector.py (đọc bởi body_engine.py).
+# Sửa file này rồi Save: tracker tự nạp lại trong ~1 giây (file lỗi thì giữ bản cũ).
+#
+# Tracker gửi sang Unity bằng TÊN (giữ tên của mức 1 để Unity không phải sửa binding):
+#   /stage/pose  s <tên tư thế>              ("none" = không có)
+#   /stage/event s <tên sự kiện> f dx dy dz   (hướng trên mặt tường, 0 0 0 nếu không có)
+#
+# Đặc trưng (preview hiện giá trị để chỉnh ngưỡng). S = bề rộng vai trong ảnh, mọi khoảng cách
+# chia cho S nên không phụ thuộc người đứng xa / gần camera:
+#   wrist_gap         khoảng cách hai cổ tay / S
+#   spread            khoảng cách NGANG hai cổ tay / S
+#   left_height       (y vai trái - y cổ tay trái) / S; dương = cổ tay cao hơn vai
+#   right_height      tương tự bên phải
+#   left_above_head   cổ tay trái cao hơn mũi (true / false)
+#   right_above_head  tương tự bên phải
+# Trái / phải = tay thật của người diễn.
+#
+# Tư thế: xét từ trên xuống, tư thế ĐẦU TIÊN khớp được chọn.
+#   when: {đặc_trưng: {min: .., max: ..}}   (có thể bỏ một đầu)   hoặc   {đặc_trưng: true/false}
+
+settings:
+  debounce_frames: 3   # số khung liên tiếp một tư thế phải giữ trước khi được tính
+  unmatched: none      # không khớp tư thế nào: none = gửi "none", keep = giữ tư thế trước
+
+poses:
+  v:            # hai tay giơ cao chữ V qua đầu -> cá xoay quanh (FishBoids "v" = Orbit)
+    when: {left_above_head: true, right_above_head: true, wrist_gap: {min: 1.8}}
+
+  open:         # dang rộng hai cánh tay ngang vai
+    when: {spread: {min: 2.6}, left_height: {min: -0.6, max: 0.8}, right_height: {min: -0.6, max: 0.8}}
+
+  two_cupped:   # hai cổ tay khép lại trước ngực / bụng -> thiên thạch (AsteroidField tự kiểm việc nâng lên)
+    when: {wrist_gap: {max: 0.8}, left_height: {min: -2.5, max: 0.5}, right_height: {min: -2.5, max: 0.5}}
+
+# Sự kiện một lần.
+#   type: swipe  -> cổ tay vung nhanh (đo SO VỚI tâm vai: đi lại / bước ngang không tính)
+#       hand:      any | left | right
+#       distance:  quãng đường tối thiểu (tính theo S) ...
+#       window:    ... trong khoảng thời gian này (giây)
+#       rearm:     sau một lần vung phải giữ yên tay chừng này giây mới vung tiếp
+#       direction: any | left | right | up | down  (lệch tối đa "cone" độ, mặc định 45)
+#       pose:      (tùy chọn) chỉ nhận khi đang giữ tư thế này
+#   type: hold   -> giữ tư thế "pose" đủ "seconds" giây (bắn một lần mỗi lần vào tư thế)
+events:
+  swipe2:       # vung nhanh cả cánh tay ngang người -> cá phóng theo hướng vung
+    type: swipe
+    hand: any
+    distance: 1.5
+    window: 0.3
+    rearm: 0.5
+    direction: any
