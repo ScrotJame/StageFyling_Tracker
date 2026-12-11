@@ -14,6 +14,7 @@ tuned at the desk.
     python mock_performer_sender.py --swipe-every 5 --swipe-event my_swipe
     python mock_performer_sender.py --hands                     # two hands + curl, pose two_cupped
     python mock_performer_sender.py --hands --hands-period 8    # faster curl cycle
+    python mock_performer_sender.py --hands --curl-unknown      # curl = -1 like tracker_stage_projector.py
 
 --hands simulates the two hands of the hand tracker: /stage/hand/left and /stage/hand/right
 (tracked, x, y, z, curl) on both sides of the flight path (the performer = their midpoint, as
@@ -32,7 +33,7 @@ import random
 import time
 
 from stage_osc import (DEFAULT_HOST, DEFAULT_PORT, POSE_NONE, StageOscSender, clamp, matrix_from_unity_euler,
-                       unity_euler_from_matrix)
+                       unity_euler_from_matrix, CURL_UNKNOWN)
 
 LEGACY_POSES = {"free": "open", "gather": "fist", "orbit": "v"}  # old --gesture values
 POSE_CYCLE = ("open", "fist", "v")
@@ -222,11 +223,15 @@ def main():
                    help="also send /stage/hand/left + /stage/hand/right with a curl cycle; the pose follows "
                         "the curls (open -> two_cupped -> fist) and replaces --pose")
     p.add_argument("--hands-period", type=float, default=12.0, help="seconds per --hands curl cycle")
+    p.add_argument("--curl-unknown", action="store_true",
+                   help="with --hands: send curl = -1 (CURL_UNKNOWN) like the projector body tracker")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--view", action="store_true",
                    help="open a 'StageFlying mock tracker' window (front view of the path, for the demo video)")
     args = p.parse_args()
+    if args.curl_unknown and not args.hands:
+        p.error("--curl-unknown needs --hands")
     view = MockView() if args.view else None
 
     osc = StageOscSender(args.host, args.port)
@@ -274,8 +279,9 @@ def main():
                 cl, cr = hand_curls(th, args.hands_period)
                 for side, (hx, hy, hz), c in zip(("left", "right"), hand_positions(t, (x, y, z), cl, cr), (cl, cr)):
                     if visible:
+                        curl = CURL_UNKNOWN if args.curl_unknown else clamp(c + random.gauss(0, j), 0.0, 1.0)
                         osc.hand(side, True, clamp(hx + random.gauss(0, j)), clamp(hy + random.gauss(0, j)),
-                                 clamp(hz + random.gauss(0, j)), clamp(c + random.gauss(0, j), 0.0, 1.0))
+                                 clamp(hz + random.gauss(0, j)), curl)
                     else:
                         osc.hand(side, False)
                 hand_pose = hands_pose(cl, cr)  # kept through dropouts (Unity holds the pose anyway)

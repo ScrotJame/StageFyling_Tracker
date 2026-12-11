@@ -38,6 +38,9 @@ is visible; when it disappears tracked 0 is sent once (with the last x y z curl)
 resends the last state of each hand once per second. Two separate addresses (no string argument)
 so Unity does not allocate per packet. When BOTH hands are cupped the tracker sends the pose
 "two_cupped" on /stage/pose (gestures.yaml, section two_hand_poses).
+curl = -1 (CURL_UNKNOWN) means "not measured": the body tracker (tracker_stage_projector.py)
+sees only wrists from 3-5 m, not fingers. Unity then ignores the curl and relies on the named
+pose (/stage/pose) alone; values 0..1 keep their meaning.
 
 Legacy (still accepted by Unity, ignored while /stage/pose arrives):
 /stage/performer/gesture (i mode): 0 = free ("open"), 1 = gather ("fist"), 2 = orbit ("v").
@@ -62,6 +65,7 @@ POSE_NONE = "none"
 ADDR_HAND_LEFT = "/stage/hand/left"        # i tracked, f x, f y, f z, f curl (person's real left hand)
 ADDR_HAND_RIGHT = "/stage/hand/right"      # i tracked, f x, f y, f z, f curl (person's real right hand)
 HAND_ADDRESSES = {"left": ADDR_HAND_LEFT, "right": ADDR_HAND_RIGHT}
+CURL_UNKNOWN = -1.0  # curl argument of /stage/hand/*: the tracker cannot measure finger curl
 ADDR_TIMECODE = "/show/timecode"           # f seconds, s "HH:MM:SS:FF"
 
 GESTURE_FREE, GESTURE_GATHER, GESTURE_ORBIT = 0, 1, 2
