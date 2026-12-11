@@ -26,6 +26,8 @@ def validate_corners(corners):
     pts = np.asarray(corners, dtype=np.float64)
     if pts.shape != (4, 2):
         raise ValueError(f"need 4 corners (u, v), got shape {pts.shape}")
+    if not np.isfinite(pts).all():
+        raise ValueError("corners must be finite numbers")
     for i in range(4):
         a, b, c = pts[i], pts[(i + 1) % 4], pts[(i + 2) % 4]
         e1, e2 = b - a, c - b

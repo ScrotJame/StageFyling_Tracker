@@ -46,6 +46,7 @@ WINDOW = "tracker_stage_projector"
 GREEN, YELLOW, RED, CYAN, MAGENTA = (0, 255, 0), (0, 255, 255), (0, 0, 255), (255, 255, 0), (255, 0, 255)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 CAMERA_LOST_S = 0.5  # continuous read failures before the performer is reported untracked
+LOST_RESEND_S = 1.0  # while the camera stays gone, the untracked state is re-sent this often
 
 
 def parse_args():
@@ -145,7 +146,19 @@ def fmt(v):
     return f"{v:+.2f}"
 
 
-def draw_preview(frame, H, corners, calibrated, landmarks, hands_px, wall_hands, pose_name, feats, fps, ms):
+def send_untracked(osc, resend):
+    """Report 'no performer': tracked 0, both hands 0, pose none. resend=True also re-sends the
+    state the sender already holds (hands first, so keep_alive() repeats tracked 0 for them)."""
+    osc.hand("left", False)
+    osc.hand("right", False)
+    if resend:
+        osc.keep_alive()
+    osc.tracked(False)
+    osc.pose(POSE_NONE)
+
+
+def draw_preview(frame, H, corners, calibrated, landmarks, hands_px, wall_hands, pose_name, feats, fps, ms,
+                 reload_error=None):
     Hinv = np.linalg.inv(H)
     cv2.polylines(frame, [np.int32(corners).reshape(-1, 1, 2)], True, YELLOW, 2)
     for g in (-0.5, 0.0, 0.5):  # wall grid
@@ -167,6 +180,9 @@ def draw_preview(frame, H, corners, calibrated, landmarks, hands_px, wall_hands,
                 (10, 50), FONT, 0.45, GREEN, 1)
     if not calibrated:
         cv2.putText(frame, "NOT CALIBRATED - press C", (10, 80), FONT, 0.8, RED, 2)
+    if reload_error:
+        cv2.putText(frame, reload_error.encode("ascii", "replace").decode()[:80],
+                    (10, frame.shape[0] - 10), FONT, 0.45, RED, 1)
 
 
 def main():
@@ -191,7 +207,8 @@ def main():
     t0 = time.perf_counter()
     fps_t, fps_n, fps, ms_sum, ms = t0, 0, 0.0, 0.0, 0.0
     pose_name = POSE_NONE
-    fail_since, lost_sent = None, False
+    fail_since, lost_sent, last_lost_send = None, False, 0.0
+    reload_error = None
     with mp_pose.Pose(model_complexity=args.model, smooth_landmarks=False, enable_segmentation=False,
                       min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose_model:
         try:
@@ -202,12 +219,13 @@ def main():
                     if fail_since is None:
                         fail_since = now
                     if not lost_sent and now - fail_since >= CAMERA_LOST_S:
-                        lost_sent = True
-                        osc.tracked(False)
-                        osc.hand("left", False)
-                        osc.hand("right", False)
-                        osc.pose(POSE_NONE)
+                        lost_sent, last_lost_send = True, now
+                        send_untracked(osc, resend=False)
+                        engine.reset()  # pose restarts from none, as Unity was just told
                         print(f"WARNING: no camera frames for {CAMERA_LOST_S} s, sent untracked; retrying", flush=True)
+                    if lost_sent and now - last_lost_send >= LOST_RESEND_S:
+                        last_lost_send = now
+                        send_untracked(osc, resend=True)
                     if args.max_seconds and now - t0 >= args.max_seconds:
                         break
                     time.sleep(0.01)
@@ -230,6 +248,9 @@ def main():
                 def to_wall(u, v):
                     return pc.map_point(H, u, v)
 
+                def to_wall_dir(u, v):  # unclamped: swipe directions must not bend past the clamp
+                    return pc.map_point(H, u, v, limit=float("inf"))
+
                 ls, rs = points["left_shoulder"], points["right_shoulder"]
                 body_ok = ls is not None and rs is not None
                 if body_ok:
@@ -246,7 +267,7 @@ def main():
                         wall_hands[side] = (x, y)
                         osc.hand(side, True, x, y, 0.0, CURL_UNKNOWN)
 
-                pose_name, events, feats = engine.update(t, points, to_wall)
+                pose_name, events, feats = engine.update(t, points, to_wall_dir)
                 osc.pose(pose_name)
                 for name, dx, dy in events:
                     osc.event(name, dx, dy, 0.0)
@@ -264,13 +285,14 @@ def main():
                     msg = engine.check_reload()
                     if msg:
                         print(msg, flush=True)
+                        reload_error = msg if "NOT reloaded" in msg else None
                 if args.max_seconds and now - t0 >= args.max_seconds:
                     break
                 if args.no_preview:
                     continue
 
                 draw_preview(frame, H, corners, calibrated, res.pose_landmarks, hands_px, wall_hands,
-                             pose_name, feats, fps, ms)
+                             pose_name, feats, fps, ms, reload_error)
                 if calib.active:
                     calib.draw(frame)
                 cv2.imshow(WINDOW, frame)
@@ -283,7 +305,7 @@ def main():
                     elif key == 13 and len(calib.points) == 4:
                         try:
                             pc.save(args.calib, calib.points, w, h, args.camera)
-                        except ValueError as exc:
+                        except (ValueError, OSError) as exc:
                             calib.error, calib.points = str(exc), []
                         else:
                             corners, calibrated = list(calib.points), True

@@ -64,6 +64,13 @@ class ProjectorCalibTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pc.homography([(100.0, 80.0), (540.0, 60.0), (300.0, 200.0), (80.0, 400.0)])
 
+    def test_rejects_non_finite(self):
+        for bad in (float("nan"), float("inf")):
+            corners = [list(c) for c in SKEW]
+            corners[2][0] = bad
+            with self.assertRaises(ValueError):
+                pc.validate_corners(corners)
+
     def test_rejects_wrong_count(self):
         with self.assertRaises(ValueError):
             pc.validate_corners(SKEW[:3])
