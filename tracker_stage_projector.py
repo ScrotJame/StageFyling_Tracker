@@ -45,6 +45,7 @@ HAND_LANDMARKS = {"left": (L.LEFT_WRIST, L.LEFT_PINKY, L.LEFT_INDEX),
 WINDOW = "tracker_stage_projector"
 GREEN, YELLOW, RED, CYAN, MAGENTA = (0, 255, 0), (0, 255, 255), (0, 0, 255), (255, 255, 0), (255, 0, 255)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
+CAMERA_LOST_S = 0.5  # continuous read failures before the performer is reported untracked
 
 
 def parse_args():
@@ -190,13 +191,30 @@ def main():
     t0 = time.perf_counter()
     fps_t, fps_n, fps, ms_sum, ms = t0, 0, 0.0, 0.0, 0.0
     pose_name = POSE_NONE
+    fail_since, lost_sent = None, False
     with mp_pose.Pose(model_complexity=args.model, smooth_landmarks=False, enable_segmentation=False,
                       min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose_model:
         try:
             while True:
                 ok, frame = cap.read()
                 if not ok:
+                    now = time.perf_counter()
+                    if fail_since is None:
+                        fail_since = now
+                    if not lost_sent and now - fail_since >= CAMERA_LOST_S:
+                        lost_sent = True
+                        osc.tracked(False)
+                        osc.hand("left", False)
+                        osc.hand("right", False)
+                        osc.pose(POSE_NONE)
+                        print(f"WARNING: no camera frames for {CAMERA_LOST_S} s, sent untracked; retrying", flush=True)
+                    if args.max_seconds and now - t0 >= args.max_seconds:
+                        break
+                    time.sleep(0.01)
                     continue
+                if lost_sent:
+                    print("camera frames resumed", flush=True)
+                fail_since, lost_sent = None, False
                 t = time.perf_counter()
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 rgb.flags.writeable = False
