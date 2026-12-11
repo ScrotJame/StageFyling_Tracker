@@ -10,6 +10,10 @@ Phần tracker Python của PoC StageFlying: đọc webcam trên CPU (ArUco 6-Do
 | `tracker_mediapipe_hand.py` | Bàn tay (tối đa 2) điều khiển người bay; gửi từng tay `/stage/hand/left`, `/stage/hand/right`; động tác tay đọc từ `gestures.yaml` → `/stage/pose`, `/stage/event` |
 | `gestures.yaml` | **Định nghĩa động tác** (tư thế + sự kiện). Sửa và Save khi tracker đang chạy là có hiệu lực |
 | `gesture_engine.py` | Đo bàn tay và áp luật trong `gestures.yaml` |
+| `tracker_stage_projector.py` | **Mức 2**: người đứng trước màn chiếu. MediaPipe Pose + hiệu chỉnh 4 góc → vị trí thân, hai tay (`curl = -1`), động tác từ `body_gestures.yaml` |
+| `projector_calib.py` | Hiệu chỉnh 4 góc màn chiếu (homography), lưu `projector_calib.json` |
+| `body_engine.py` | Đo thân người (chia theo bề rộng vai) và áp luật trong `body_gestures.yaml` |
+| `body_gestures.yaml` | **Động tác cánh tay** mức 2 (`v`, `open`, `two_cupped`, `swipe2`); Save là có hiệu lực |
 | `mock_performer_sender.py` | Giả lập người bay, không cần webcam (`--view`, `--speed 0`, `--pose cycle`, `--swipe-every 5`, `--hands`) |
 | `mock_timecode_sender.py` | Giả lập OSC timecode cho show |
 | `artnet_monitor.py` | Xem gói Art-Net |
@@ -99,3 +103,13 @@ Thử không cần webcam (Unity nhận cả hai tay, độ cong và tư thế):
 python mock_performer_sender.py --hands                    # chu kỳ 12 s: xòe -> hai tay cong (two_cupped) -> nắm tay phải -> xòe
 python mock_performer_sender.py --hands --hands-period 8   # nhanh hơn
 ```
+
+## Mức 2: đứng trước màn chiếu
+
+1. Dán khung băng dính **đúng tỉ lệ 16:9** (ví dụ 3,0 × 1,69 m) lên tường. Đặt webcam **ở chỗ sẽ treo máy chiếu**, nhìn trọn khung.
+2. Hiệu chỉnh: `.venv-mp\Scripts\python tracker_stage_projector.py --calibrate`, click 4 góc theo thứ tự trên-trái → trên-phải → dưới-phải → dưới-trái, Enter để lưu.
+3. Chạy: `.venv-mp\Scripts\python tracker_stage_projector.py` (phòng tối: thêm `--exposure -6`; dưới 25 fps: `--model 0`).
+4. Unity: `StageFlying.exe -sfProjector` (thêm `-sfProjectorGrid` để hiện dấu góc và chấm tay khi test).
+5. Chỉnh ngưỡng động tác trong `body_gestures.yaml` theo giá trị hiện trên preview.
+
+Test không cần camera: `python -m unittest test_body_engine test_projector_calib -v`.
