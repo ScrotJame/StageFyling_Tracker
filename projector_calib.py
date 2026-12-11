@@ -69,12 +69,16 @@ def load(path, width, height):
     ValueError when it is broken or was made at another camera resolution."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    if data.get("version") != VERSION:
-        raise ValueError(f"{path}: unsupported version {data.get('version')!r}")
-    made = (int(data["width"]), int(data["height"]))
+    try:
+        version = data.get("version")
+        made = (int(data["width"]), int(data["height"]))
+        corners = [(float(c[0]), float(c[1])) for c in data["corners_px"]]
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError(f"{path}: malformed calibration file ({exc})") from exc
+    if version != VERSION:
+        raise ValueError(f"{path}: unsupported version {version!r}")
     if made != (int(width), int(height)):
         raise ValueError(f"{path} was made at {made[0]}x{made[1]} but the camera runs at "
                          f"{width}x{height}: recalibrate (--calibrate or key C)")
-    corners = [(float(c[0]), float(c[1])) for c in data["corners_px"]]
     validate_corners(corners)
     return corners

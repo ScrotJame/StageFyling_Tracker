@@ -1,5 +1,6 @@
 """Tests for projector_calib: 4-corner wall calibration (pure functions, no camera)."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -85,6 +86,19 @@ class ProjectorCalibTests(unittest.TestCase):
     def test_load_missing_file(self):
         with self.assertRaises(FileNotFoundError):
             pc.load(os.path.join(tempfile.gettempdir(), "no_such_calib_file.json"), 640, 480)
+
+    def test_load_rejects_malformed_file(self):
+        malformed = [
+            {"version": 1, "width": 640, "height": 480},  # missing corners_px
+            [1, 2, 3],  # JSON root is a list, not an object
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "calib.json")
+            for content in malformed:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(content, f)
+                with self.assertRaises(ValueError):
+                    pc.load(path, 640, 480)
 
 
 if __name__ == "__main__":
