@@ -72,6 +72,8 @@ Task 10 phải ghi các điểm này vào spec và log:
 5. Tracker mất hình camera ≥ 0,5 s: gửi untracked (tracked 0, hai tay 0, pose none) một lần, lặp lại mỗi giây trong lúc mất, reset engine; tiếp tục thử đọc (thêm khi review).
 6. `projector_calib.load`: file hỏng cấu trúc -> `ValueError` (thêm khi review).
 7. Hướng swipe tính trên ánh xạ không kẹp ±1,5 (vị trí gửi đi vẫn kẹp).
+8. Task 8 Step 3: project Unity bật domain reload khi vào Play, nên `StageArgs.EditorOverride` đặt trước Play bị xóa. Chạy khô trong Editor: tick `forceInEditor` trên `ProjectorMode`, hoặc trong Play gọi `ProjectorMode.Apply()` rồi thêm component `ProjectorGrid` (đã làm cách này khi nghiệm thu #1). Bản Build không bị ảnh hưởng.
+9. Task 8 Step 4: ô tay đúng chiều trục y (cyan ở góc trên-trái), không cần sửa `HandPixel`.
 
 ---
 
